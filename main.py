@@ -26,11 +26,13 @@ import os
 import re
 import threading
 import time
+import urllib.request
 import uuid
 from collections import defaultdict, deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional, Union
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
@@ -885,6 +887,211 @@ APP_VERSION = "2026.12.16-mention-call"
 @app.get("/healthz")
 def healthz():
     return {"ok": True, "storage": store.backend, "version": APP_VERSION}
+
+
+# ---------------------------------------------------------------- Even G2 대시보드 위젯
+# Even G2 Widget(1분 자동 회전)이 읽는 공개 GET 엔드포인트.
+# 소스: GitHub Pages news.json — 5분 인메모리 캐시, 실패 시 이전 캐시 유지.
+# 표준 라이브러리만 사용한다(urllib.request, zoneinfo, time, json).
+
+EVEN_WIDGET_SOURCE_URL = "https://ipudding1986-eng.github.io/Even/news.json"
+EVEN_WIDGET_CACHE_TTL = 300  # 5분
+EVEN_WIDGET_FETCH_TIMEOUT = 10  # 초
+EVEN_WIDGET_MAX_BYTES = 1024 * 1024
+
+# Widget 컨테이너 기준 (widget/layout.json: Card 352×288 · Expanded 576×288,
+# 폰트 20px · 줄높이 28px). headline은 Card 3줄·Expanded 2줄, summary는 3줄,
+# comment는 Expanded 2줄이 상한이다.
+_EW_FONT_PX = 20
+_EW_CARD_TEXT_WIDTH = 320   # x=16, width=320
+_EW_EXP_TEXT_WIDTH = 528    # x=24, width=528
+_EW_WEEKDAYS = ("월", "화", "수", "목", "금", "토", "일")
+
+_even_widget_cache: dict = {"feed": None, "fetched_at": 0.0}
+_even_widget_lock = threading.Lock()
+
+
+def _ew_is_wide(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x1100 <= o <= 0x115F or 0x2E80 <= o <= 0xA4CF or 0xAC00 <= o <= 0xD7A3
+        or 0xF900 <= o <= 0xFAFF or 0xFE30 <= o <= 0xFE4F or 0xFF00 <= o <= 0xFF60
+        or 0xFFE0 <= o <= 0xFFE6 or 0x2190 <= o <= 0x27BF or 0x2500 <= o <= 0x257F
+        or 0x25A0 <= o <= 0x25FF
+    )
+
+
+def _ew_char_cols(ch: str) -> float:
+    return 1.0 if _ew_is_wide(ch) else 0.55
+
+
+def _ew_width(text: str) -> float:
+    return sum(_ew_char_cols(c) for c in text)
+
+
+def _ew_wrap(text: str, max_cols: float) -> list[str]:
+    lines, cur, cur_w = [], "", 0.0
+    for word in text.split(" "):
+        add = _ew_width(word) + (0.55 if cur else 0.0)
+        if cur_w + add <= max_cols:
+            cur = (cur + " " + word) if cur else word
+            cur_w += add
+            continue
+        if cur:
+            lines.append(cur)
+            cur, cur_w = "", 0.0
+        for ch in word:
+            cw = _ew_char_cols(ch)
+            if cur_w + cw > max_cols:
+                lines.append(cur)
+                cur, cur_w = "", 0.0
+            cur += ch
+            cur_w += cw
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _ew_fit(text: str, max_cols: float, max_lines: int) -> str:
+    """컨테이너 컬럼/줄 수 안에 들어가도록 문장 경계 우선으로 다듬는다."""
+    if len(_ew_wrap(text, max_cols)) <= max_lines:
+        return text
+    sentences = re.split(r"(?<=[.])\s+", text.strip())
+    if len(sentences) > 1:
+        acc = ""
+        for s in sentences:
+            candidate = (acc + " " + s).strip() if acc else s
+            if len(_ew_wrap(candidate, max_cols)) <= max_lines:
+                acc = candidate
+            else:
+                break
+        if acc:
+            return acc
+    trimmed = text
+    while len(trimmed) > 1 and len(_ew_wrap(trimmed + "…", max_cols)) > max_lines:
+        trimmed = trimmed[:-1]
+    return trimmed.rstrip(" ,·…") + "…"
+
+
+def _ew_kst_now() -> datetime:
+    try:
+        return datetime.now(ZoneInfo("Asia/Seoul"))
+    except Exception:  # noqa: BLE001 — tzdata 없는 환경은 고정 KST(UTC+9)로 폴백
+        return datetime.now(KST)
+
+
+def _ew_fetch_feed() -> dict:
+    request = urllib.request.Request(
+        EVEN_WIDGET_SOURCE_URL,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "ai-office-relay-even-widget/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=EVEN_WIDGET_FETCH_TIMEOUT) as resp:
+        raw = resp.read(EVEN_WIDGET_MAX_BYTES + 1)
+    if len(raw) > EVEN_WIDGET_MAX_BYTES:
+        raise ValueError("news.json 응답이 너무 큼")
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("news.json 형식 오류")
+    items = doc.get("items")
+    if not isinstance(items, list) or not items:
+        raise ValueError("news.json에 items가 없음")
+    clean_items = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = " ".join(str(item.get("title") or "").split())
+        if not title:
+            continue
+        clean_items.append({
+            "title": title,
+            "summary": " ".join(str(item.get("summary") or "").split()),
+            "comment": " ".join(str(item.get("comment") or "").split()),
+        })
+    if not clean_items:
+        raise ValueError("news.json에 표시할 기사가 없음")
+    return {
+        "date": str(doc.get("date") or ""),
+        "weekday": str(doc.get("weekday") or ""),
+        "items": clean_items,
+    }
+
+
+def _ew_get_feed(now: Optional[float] = None) -> Optional[dict]:
+    """5분 캐시. 신선하면 캐시 반환, 만료 시 재요청, 실패 시 이전 캐시 유지."""
+    now = time.time() if now is None else now
+    with _even_widget_lock:
+        cached = _even_widget_cache.get("feed")
+        fetched_at = float(_even_widget_cache.get("fetched_at") or 0.0)
+        if cached is not None and (now - fetched_at) < EVEN_WIDGET_CACHE_TTL:
+            return cached
+        try:
+            feed = _ew_fetch_feed()
+        except Exception:  # noqa: BLE001 — 네트워크/파싱 실패 시 이전 캐시 유지
+            return cached
+        _even_widget_cache["feed"] = feed
+        _even_widget_cache["fetched_at"] = now
+        return feed
+
+
+def _ew_date_label(feed: Optional[dict], now_kst: datetime) -> str:
+    if feed:
+        parts = str(feed.get("date") or "").split("-")
+        if len(parts) == 3:
+            try:
+                label = f"{int(parts[1])}월 {int(parts[2])}일"
+                weekday = str(feed.get("weekday") or "").strip()
+                return label + (f" ({weekday})" if weekday else "")
+            except ValueError:
+                pass
+    return f"{now_kst.month}월 {now_kst.day}일 ({_EW_WEEKDAYS[now_kst.weekday()]})"
+
+
+def _ew_build_response(feed: Optional[dict], now_kst: datetime, now_ts: float,
+                       offset: int = 0) -> dict:
+    """1분마다 다음 기사로 회전하는 Widget 응답(manifest responseMap과 동일 스키마)."""
+    date_label = _ew_date_label(feed, now_kst)
+    time_label = now_kst.strftime("%H:%M")
+    items = (feed or {}).get("items") or []
+    if not items:
+        return {
+            "date": date_label,
+            "time": time_label,
+            "index": "1/1",
+            "headline": "뉴스 브리핑 준비 중",
+            "summary": "잠시 후 자동으로 다시 표시됩니다",
+            "comment": "피드 연결을 다시 시도하고 있습니다",
+        }
+    idx = (int(now_ts // 60) + int(offset)) % len(items)
+    item = items[idx]
+    card_cols = _EW_CARD_TEXT_WIDTH / _EW_FONT_PX      # 16
+    exp_cols = _EW_EXP_TEXT_WIDTH / _EW_FONT_PX        # 26.4
+    # 한 줄에 꽉 차면 폰트 메트릭 오차로 더 접힐 수 있어 1칸씩 여유를 둔다.
+    headline = _ew_fit(item["title"], card_cols - 1, 3)
+    headline = _ew_fit(headline, exp_cols - 1.4, 2)
+    summary = _ew_fit(item["summary"], card_cols - 1, 3)
+    summary = _ew_fit(summary, exp_cols - 1.4, 3)
+    comment = _ew_fit(item["comment"], exp_cols - 1.4, 2)
+    return {
+        "date": date_label,
+        "time": time_label,
+        "index": f"{idx + 1}/{len(items)}",
+        "headline": headline,
+        "summary": summary,
+        "comment": comment,
+    }
+
+
+@app.get("/even-widget")
+def even_widget(offset: int = 0):
+    """Even G2 Widget용 공개 JSON (로그인 없음, 1분마다 다음 기사로 자동 회전)."""
+    now_ts = time.time()
+    now_kst = _ew_kst_now()
+    feed = _ew_get_feed(now_ts)
+    payload = _ew_build_response(feed, now_kst, now_ts, offset)
+    return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- 공개 카운터
