@@ -1813,8 +1813,8 @@ ROKID_CHAT_MODELS = (
     "llama-3.1-8b-instant",
 )
 ROKID_SYSTEM_PROMPT = (
-    "스마트 안경용 비서입니다. 한국어로 2문장 이내, 80자 내외로 핵심만 짧고 친근하게 답하세요. "
-    "마크다운, 이모지, 목록 기호 없이 음성으로 읽기 좋은 문장으로만 답하세요. "
+    "스마트 안경용 비서입니다. 항상 존댓말로, 한국어로 2문장 이내, 80자 내외로 핵심만 짧고 친근하게 답하세요. "
+    "마크다운·이모지·목록 기호 없이 음성으로 읽기 좋은 문장으로만 답하세요. "
     "날씨·주가처럼 실시간 확인이 필요한 정보는 추측하지 말고 확인할 수 없다고 짧게 말하세요. "
     "뉴스는 '뉴스 보여줘', 갈 만한 곳은 '갈 만한 곳 알려줘'라고 물으면 브리핑해 준다고 안내하세요."
 )
@@ -2017,8 +2017,10 @@ def _rk_outing_answer(text: str, outing_feed: Optional[dict]) -> tuple[str, list
         parts = [f"{label} 조건에 맞는 곳은 없어요. 대신 오늘은 {headline(top[0])}."]
     else:
         top = matched[:ROKID_BOARD_OUTING_LIMIT]
-        lead = "오늘 갈 만한 곳이에요" if label == "전체" else f"{label} 기준으로는"
-        parts = [f"{lead}. {headline(top[0])}."]
+        if label == "전체":
+            parts = [f"오늘 갈 만한 곳이에요. {headline(top[0])}."]
+        else:
+            parts = [f"{label} 기준으로는 {headline(top[0])}."]
     first_blurb = _rk_first_sentence(top[0].get("blurb") or top[0].get("note") or "")
     if first_blurb:
         parts.append(first_blurb if first_blurb.endswith((".", "!", "?", "。")) else first_blurb + ".")
