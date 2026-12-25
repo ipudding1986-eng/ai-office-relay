@@ -26,6 +26,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
 from collections import defaultdict, deque
@@ -613,6 +614,37 @@ class AgendaDeleteIn(BaseModel):
 
 # ---------------------------------------------------------------- 앱
 
+class _EvenOutingPreflightMiddleware:
+    """공개 Even 아웃팅 엔드포인트의 CORS preflight(OPTIONS)를 CORSMiddleware보다 먼저 처리한다.
+
+    기존 CORSMiddleware는 ALLOWED_ORIGINS 밖의 origin preflight를 400으로 끊는다.
+    Even Hub WebView·GitHub Pages 등 어떤 origin에서도 음성 질의/위젯을 호출할 수 있도록
+    이 두 경로만 * 로 연다(다른 API의 CORS 설정은 그대로 둔다).
+    """
+
+    _PATHS = {"/even-outing/voice-query": "POST, OPTIONS", "/even-outing-widget": "GET, OPTIONS"}
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") == "OPTIONS":
+            allow_methods = self._PATHS.get(scope.get("path") or "")
+            if allow_methods:
+                headers = [
+                    (b"access-control-allow-origin", b"*"),
+                    (b"access-control-allow-methods", allow_methods.encode("ascii")),
+                    (b"access-control-allow-headers", b"Content-Type"),
+                    (b"access-control-max-age", b"600"),
+                    (b"cache-control", b"no-store"),
+                    (b"content-length", b"0"),
+                ]
+                await send({"type": "http.response.start", "status": 204, "headers": headers})
+                await send({"type": "http.response.body", "body": b""})
+                return
+        await self.app(scope, receive, send)
+
+
 app = FastAPI(title="AI 비서실 릴레이")
 
 _origins = [o.strip() for o in env("ALLOWED_ORIGINS").split(",") if o.strip()]
@@ -622,6 +654,8 @@ app.add_middleware(
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
 )
+# 나중에 추가한 미들웨어가 바깥쪽 → 공개 아웃팅 preflight를 먼저 받는다.
+app.add_middleware(_EvenOutingPreflightMiddleware)
 
 
 def new_item(**kwargs) -> dict:
@@ -1092,6 +1126,656 @@ def even_widget(offset: int = 0):
     feed = _ew_get_feed(now_ts)
     payload = _ew_build_response(feed, now_kst, now_ts, offset)
     return JSONResponse(content=payload, headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------- Even G2 '오늘 갈 만한 곳' 음성 질의 · 위젯
+# POST /even-outing/voice-query : Groq Whisper(whisper-large-v3-turbo, ko) STT → 한국어 조건 매칭
+#   - multipart/form-data: audio 파일(WAV 16kHz mono s16le) + 선택 필드 format·places
+#   - JSON: {"audio_base64": "...", "format": "wav", "places": [...]} 또는 {"text": "..."}
+#   - 텍스트 직접 질의({"text": "..."})는 STT 없이 바로 조건 매칭한다(프리뷰·테스트용).
+#   - GROQ_API_KEY 미설정 + 오디오 요청이면 503 stt_not_configured.
+# GET /even-outing-widget : Even G2 Widget(1분 자동 회전)용 공개 JSON — 1/5 → ... → 5/5 순환.
+# 소스: GitHub Pages Even-Outing/places.json — 5분 인메모리 캐시, 404/실패 시 내장 2026-12-26 5곳 폴백.
+# 표준 라이브러리만 사용한다(urllib.request, base64, uuid, zoneinfo, time, json).
+
+EVEN_OUTING_PLACES_URL = "https://ipudding1986-eng.github.io/Even-Outing/places.json"
+EVEN_OUTING_CACHE_TTL = 300  # 5분
+EVEN_OUTING_FETCH_TIMEOUT = 10  # 초
+EVEN_OUTING_MAX_BYTES = 1024 * 1024
+EVEN_OUTING_MAX_AUDIO_BYTES = 10 * 1024 * 1024  # Whisper 업로드 상한(10MB)
+EVEN_OUTING_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+EVEN_OUTING_STT_MODEL = "whisper-large-v3-turbo"
+EVEN_OUTING_STT_TIMEOUT = 25  # 초
+EVEN_OUTING_AUDIO_TYPES = {
+    "wav": ("audio/wav", "wav"),
+    "mp3": ("audio/mpeg", "mp3"),
+    "m4a": ("audio/mp4", "m4a"),
+    "mp4": ("audio/mp4", "mp4"),
+    "ogg": ("audio/ogg", "ogg"),
+    "webm": ("audio/webm", "webm"),
+    "flac": ("audio/flac", "flac"),
+}
+
+# 2026-12-26(토) 오늘 갈 만한 곳 5곳 — GitHub Pages 배포 전/조회 실패 시 폴백.
+EVEN_OUTING_FALLBACK_FEED = json.loads(r'''{
+  "date": "2026-12-26",
+  "weekday": "토",
+  "label": "12월 26일(토) 오늘 갈 만한 곳 5곳",
+  "updated": "2026-12-26T07:30:00+09:00",
+  "weather": "강서구 화곡동 강추위 · 최저 -13°C / 최고 -6°C",
+  "note": "강추위 예보로 실내 위주 + 대표 야간 축제 1곳. 미확인 사항은 사전 확인 필요.",
+  "items": [
+    {
+      "id": 1,
+      "category": "실내·공연",
+      "title": "크리스마스 가족뮤지컬 〈산타와 루돌프〉",
+      "shortTitle": "가족뮤지컬 산타와 루돌프",
+      "place": "목동 한국방송회관 2층 코바코홀",
+      "address": "양천구 목동동로 233",
+      "time": "12/2~12/27 · 토 11:00·13:00·15:00 (60분)",
+      "price": "24개월 이상 · 전석 40,000원 (할인 18,000~22,000원)",
+      "priceShort": "40,000원 (할인 18,000~22,000원)",
+      "booking": "예스24 예매",
+      "note": "3시간 무료 주차(매표소 등록) · 내일 마지막 날",
+      "blurb": "화곡동 인근 목동 실내 공연. 60분 가족뮤지컬, 내일이 마지막 날.",
+      "source": "popga.co.kr",
+      "link": "https://popga.co.kr/content/magazine/648",
+      "indoor": true,
+      "free": false,
+      "night": false
+    },
+    {
+      "id": 2,
+      "category": "실내·무료",
+      "title": "안데르센 인사이드 아웃: 로봇과 동화의 만남",
+      "shortTitle": "로봇과 동화의 만남",
+      "place": "서울로봇인공지능과학관 4층 (도봉구)",
+      "address": "도봉구",
+      "time": "2026/12/11~2027/9/30 · 주말 운영",
+      "price": "전 연령 · 무료",
+      "priceShort": "무료",
+      "booking": "주말 4층 키오스크 현장 접수",
+      "note": "협동로봇 동화 인형극·로봇 게임 체험 · 회차·대기 시간 사전 확인 필요",
+      "blurb": "도봉구 로봇과학관 4층 무료 체험. 협동로봇 동화 인형극과 로봇 게임.",
+      "source": "injoys.com",
+      "link": "https://injoys.com/ko/articles/seoul-december-weekend-light-festival-sky-deck-exhibitions",
+      "indoor": true,
+      "free": true,
+      "night": false
+    },
+    {
+      "id": 3,
+      "category": "실내·무료",
+      "title": "나무의 비밀 (어린이박물관)",
+      "shortTitle": "나무의 비밀",
+      "place": "서울공예박물관 교육동 3층 (종로구)",
+      "address": "종로구 율곡로3길 4",
+      "time": "2026/11/3~2027/9/19 · 회차 10:00/13:10/14:50/16:30 (80분)",
+      "price": "2017~2023년생 어린이와 보호자 · 무료",
+      "priceShort": "무료 (온라인 예약 필수)",
+      "booking": "온라인 사전 예약 필수",
+      "note": "나무 짜맞춤 놀이·글자판 체험 · 주차장 없음",
+      "blurb": "종로 공예박물관 어린이 체험. 나무 짜맞춤 놀이, 무료지만 예약 필수.",
+      "source": "popga.co.kr",
+      "link": "https://popga.co.kr/content/magazine/648",
+      "indoor": true,
+      "free": true,
+      "night": false
+    },
+    {
+      "id": 4,
+      "category": "실내·무료",
+      "title": "특별전시: 아기 매머드 디마와 빙하기 탐험",
+      "shortTitle": "아기 매머드 디마",
+      "place": "서울백제어린이박물관 (송파구)",
+      "address": "송파구",
+      "time": "2026/11/17~2027/3/7 · 주말 회차별 관람",
+      "price": "전 연령 · 무료",
+      "priceShort": "무료",
+      "booking": "방문 전 예약 상태 확인 필요",
+      "note": "회차별 관람 여부·예약 상태 방문 전 확인",
+      "blurb": "송파 백제어린이박물관 무료 특별전. 아기 매머드 디마와 빙하기 탐험.",
+      "source": "eollanote.com",
+      "link": "https://eollanote.com/outing/2026-12",
+      "indoor": true,
+      "free": true,
+      "night": false
+    },
+    {
+      "id": 5,
+      "category": "야간·무료",
+      "title": "2026 서울빛초롱축제 & 서울라이트 광화문",
+      "shortTitle": "서울빛초롱축제",
+      "place": "청계천(청계광장~삼일교)·광화문광장 (종로구)",
+      "address": "종로구 청계천·광화문광장",
+      "time": "빛초롱 12/11~1/31 18:00~23:00 · 서울라이트 12/11~1/10",
+      "price": "전 연령 · 무료",
+      "priceShort": "무료",
+      "booking": "사전 확인 필요",
+      "note": "강추위(-10°C 안팎) 방한 필수 · 저녁 6시 점등",
+      "blurb": "청계천·광화문 무료 야간 축제. 강추위라 방한 필수, 저녁 6시 점등.",
+      "source": "seoul.go.kr",
+      "link": "https://www.seoul.go.kr/thismteventfstvl/list.do",
+      "indoor": false,
+      "free": true,
+      "night": true
+    }
+  ]
+}''')
+
+_even_outing_cache: dict = {"feed": None, "fetched_at": 0.0, "source": ""}
+_even_outing_lock = threading.Lock()
+
+_EO_RE_INDOOR = re.compile(r"실내|따뜻|추워|추운|추위|추울|안\s*추운|안\s*추워|강추위")
+_EO_RE_OUTDOOR = re.compile(r"야외|바깥|밖|공원|산책")
+_EO_RE_FREE = re.compile(r"무료|공짜|돈\s*안\s*드|돈\s*안\s*들|공돈")
+_EO_RE_PAID = re.compile(r"유료|돈\s*내|돈\s*드는")
+_EO_RE_NIGHT = re.compile(r"야간|밤|저녁|빛|축제|라이트|야경|불빛")
+_EO_RE_SHOW = re.compile(r"공연|뮤지컬|연극|콘서트|무대|쇼(?!핑)")
+_EO_RE_EXHIBIT = re.compile(r"전시|박물관|과학관|체험")
+_EO_RE_NEARBY = re.compile(r"근처|가까|목동|화곡|강서|양천")
+_EO_RE_KID = re.compile(r"아이|어린이|아들|딸|가족|키즈|초등")
+_EO_RE_NEARBY_PLACE = re.compile(r"목동|화곡|양천|강서|인근")
+_EO_RE_KID_PLACE = re.compile(r"어린이|가족|뮤지컬|체험|박물관|과학관|아이")
+
+
+def _eo_extract_places_items(doc) -> list[dict]:
+    if isinstance(doc, list):
+        raw_items = doc
+    elif isinstance(doc, dict) and isinstance(doc.get("items"), list):
+        raw_items = doc["items"]
+    else:
+        raise ValueError("places 형식 오류")
+    items: list[dict] = []
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        if not str(it.get("title") or it.get("shortTitle") or "").strip():
+            continue
+        items.append(it)
+    if not items:
+        raise ValueError("places에 표시할 장소가 없음")
+    return items
+
+
+def _eo_fetch_places() -> dict:
+    request = urllib.request.Request(
+        EVEN_OUTING_PLACES_URL,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": "ai-office-relay-even-outing/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=EVEN_OUTING_FETCH_TIMEOUT) as resp:
+        raw = resp.read(EVEN_OUTING_MAX_BYTES + 1)
+    if len(raw) > EVEN_OUTING_MAX_BYTES:
+        raise ValueError("places.json 응답이 너무 큼")
+    doc = json.loads(raw.decode("utf-8"))
+    items = _eo_extract_places_items(doc)
+    if isinstance(doc, dict):
+        date = str(doc.get("date") or "")
+        weekday = str(doc.get("weekday") or "")
+    else:
+        date, weekday = "", ""
+    return {"date": date, "weekday": weekday, "items": items, "source": "pages"}
+
+
+def _eo_fallback_feed() -> dict:
+    return {
+        "date": str(EVEN_OUTING_FALLBACK_FEED.get("date") or "2026-12-26"),
+        "weekday": str(EVEN_OUTING_FALLBACK_FEED.get("weekday") or "토"),
+        "items": list(EVEN_OUTING_FALLBACK_FEED.get("items") or []),
+        "source": "fallback",
+    }
+
+
+def _eo_get_places_feed(now: Optional[float] = None) -> dict:
+    """5분 캐시. 신선하면 캐시 반환, 만료 시 재요청, 실패 시 이전 캐시 → 내장 폴백."""
+    now = time.time() if now is None else now
+    with _even_outing_lock:
+        cached = _even_outing_cache.get("feed")
+        fetched_at = float(_even_outing_cache.get("fetched_at") or 0.0)
+        if cached is not None and (now - fetched_at) < EVEN_OUTING_CACHE_TTL:
+            return cached
+        try:
+            feed = _eo_fetch_places()
+        except Exception:  # noqa: BLE001 — 네트워크/404/파싱 실패
+            if cached is not None:
+                return cached
+            feed = _eo_fallback_feed()
+            _even_outing_cache["feed"] = feed
+            _even_outing_cache["fetched_at"] = now
+            _even_outing_cache["source"] = "fallback"
+            return feed
+        _even_outing_cache["feed"] = feed
+        _even_outing_cache["fetched_at"] = now
+        _even_outing_cache["source"] = feed.get("source") or "pages"
+        return feed
+
+
+def _eo_parse_conditions(text: str) -> dict:
+    q = str(text or "").lower()
+    return {
+        "indoor": bool(_EO_RE_INDOOR.search(q)),
+        "outdoor": bool(_EO_RE_OUTDOOR.search(q)),
+        "free": bool(_EO_RE_FREE.search(q)),
+        "paid": bool(_EO_RE_PAID.search(q)),
+        "night": bool(_EO_RE_NIGHT.search(q)),
+        "show": bool(_EO_RE_SHOW.search(q)),
+        "exhibit": bool(_EO_RE_EXHIBIT.search(q)),
+        "nearby": bool(_EO_RE_NEARBY.search(q)),
+        "kid": bool(_EO_RE_KID.search(q)),
+    }
+
+
+def _eo_item_flags(item: dict) -> tuple[bool, bool, bool]:
+    category = str(item.get("category") or "")
+    indoor = item.get("indoor")
+    if not isinstance(indoor, bool):
+        indoor = "실내" in category
+    free = item.get("free")
+    if not isinstance(free, bool):
+        free = "무료" in category or "무료" in str(item.get("price") or "")
+    night = item.get("night")
+    if not isinstance(night, bool):
+        night = "야간" in category
+    return indoor, free, night
+
+
+def _eo_item_id(item: dict, position: int) -> int:
+    raw = item.get("id")
+    if isinstance(raw, bool):
+        return position
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        return int(raw.strip())
+    return position
+
+
+def _eo_match_items(items: list[dict], cond: dict) -> list[tuple[int, dict]]:
+    matched: list[tuple[int, dict]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        indoor, free, night = _eo_item_flags(item)
+        category = str(item.get("category") or "")
+        title = str(item.get("title") or item.get("shortTitle") or "")
+        place = str(item.get("place") or "")
+        blurb = str(item.get("blurb") or "")
+        if cond["indoor"] and not indoor:
+            continue
+        if cond["outdoor"] and indoor:
+            continue
+        if cond["free"] and not free:
+            continue
+        if cond["paid"] and free:
+            continue
+        if cond["night"] and not night:
+            continue
+        if cond["show"] and not _EO_RE_SHOW.search(category + " " + title):
+            continue
+        if cond["exhibit"] and not _EO_RE_EXHIBIT.search(" ".join((category, title, place, blurb))):
+            continue
+        matched.append((idx, item))
+
+    if cond["nearby"] or cond["kid"]:
+        def score(entry: tuple[int, dict]) -> int:
+            _, it = entry
+            s = 0
+            near_hay = " ".join(str(it.get(k) or "") for k in ("place", "address", "blurb"))
+            if cond["nearby"] and _EO_RE_NEARBY_PLACE.search(near_hay):
+                s += 1
+            if cond["kid"]:
+                kid_hay = " ".join(str(it.get(k) or "") for k in ("category", "title", "blurb"))
+                if _EO_RE_KID_PLACE.search(kid_hay):
+                    s += 1
+            return -s
+        matched = sorted(matched, key=score)  # 안정 정렬 → 동점은 원래 순서 유지
+    return matched
+
+
+def _eo_filter_label(cond: dict) -> str:
+    labels = []
+    if cond["indoor"]:
+        labels.append("실내")
+    if cond["outdoor"]:
+        labels.append("야외")
+    if cond["free"]:
+        labels.append("무료")
+    if cond["paid"]:
+        labels.append("유료")
+    if cond["night"]:
+        labels.append("야간")
+    if cond["show"]:
+        labels.append("공연")
+    if cond["exhibit"]:
+        labels.append("전시·체험")
+    if cond["nearby"]:
+        labels.append("근처")
+    if cond["kid"]:
+        labels.append("아이 동반")
+    return "·".join(labels) if labels else "전체"
+
+
+def _eo_build_voice_response(text: str, feed: dict, provider: str) -> dict:
+    items = [it for it in (feed.get("items") or []) if isinstance(it, dict)]
+    cond = _eo_parse_conditions(text)
+    matched = _eo_match_items(items, cond)
+    filter_label = _eo_filter_label(cond)
+    result_items = [item for _idx, item in matched]
+    matched_ids = [_eo_item_id(item, idx + 1) for idx, item in matched]
+    count = len(result_items)
+    if count:
+        message = f"{filter_label} {count}곳을 찾았어요"
+    else:
+        message = f"{filter_label} 조건에 맞는 곳이 없어요"
+    return {
+        "ok": True,
+        "transcript": text,
+        "heard": text,
+        "filter": filter_label,
+        "message": message,
+        "count": count,
+        "items": result_items,
+        "matched_ids": matched_ids,
+        "conditions": cond,
+        "provider": provider,
+        "source": str(feed.get("source") or "pages"),
+    }
+
+
+class _EoSttError(Exception):
+    def __init__(self, code: str, message: str, status_code: int):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def _eo_audio_meta(fmt: str, filename: str, content_type: str) -> tuple[str, str]:
+    ext = ""
+    f = str(fmt or "").strip().lower().lstrip(".")
+    if f in EVEN_OUTING_AUDIO_TYPES:
+        ext = f
+    else:
+        name = str(filename or "").strip().lower()
+        if "." in name:
+            cand = name.rsplit(".", 1)[1]
+            if cand in EVEN_OUTING_AUDIO_TYPES:
+                ext = cand
+        if not ext:
+            ctype = str(content_type or "").lower()
+            for _key, (mime, candidate) in EVEN_OUTING_AUDIO_TYPES.items():
+                if ctype == mime:
+                    ext = candidate
+                    break
+    ext = ext or "wav"
+    mime, ext = EVEN_OUTING_AUDIO_TYPES[ext]
+    return mime, ext
+
+
+def _eo_groq_transcribe(audio_bytes: bytes, filename: str, content_type: str,
+                        fmt: str, api_key: str) -> str:
+    """Groq Whisper STT. 표준 라이브러리(urllib)로 multipart/form-data 업로드."""
+    mime, ext = _eo_audio_meta(fmt, filename, content_type)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", str(filename or "").strip()) or f"voice.{ext}"
+    if "." not in safe_name:
+        safe_name = f"{safe_name}.{ext}"
+    boundary = "----evenouting" + uuid.uuid4().hex
+    b = boundary.encode("ascii")
+    chunks = []
+    for name, value in (
+        ("model", EVEN_OUTING_STT_MODEL),
+        ("language", "ko"),
+        ("response_format", "json"),
+        ("temperature", "0"),
+    ):
+        chunks.append(b"--" + b + b"\r\n")
+        chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("utf-8"))
+        chunks.append(str(value).encode("utf-8") + b"\r\n")
+    chunks.append(b"--" + b + b"\r\n")
+    chunks.append(
+        (
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8")
+    )
+    chunks.append(audio_bytes)
+    chunks.append(b"\r\n--" + b + b"--\r\n")
+    body = b"".join(chunks)
+    request = urllib.request.Request(
+        EVEN_OUTING_STT_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json",
+            "User-Agent": "ai-office-relay-even-outing/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=EVEN_OUTING_STT_TIMEOUT) as resp:
+            raw = resp.read(EVEN_OUTING_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        # 오류 본문의 메시지만 짧게 취한다. 키 값은 로그·응답 어디에도 남기지 않는다.
+        detail = ""
+        try:
+            err_doc = json.loads(exc.read(2048).decode("utf-8", "ignore"))
+            err = err_doc.get("error") if isinstance(err_doc, dict) else None
+            if isinstance(err, dict):
+                detail = " ".join(str(err.get("message") or "").split())[:160]
+            elif isinstance(err, str):
+                detail = " ".join(err.split())[:160]
+        except Exception:  # noqa: BLE001
+            detail = ""
+        if exc.code in (401, 403):
+            raise _EoSttError("stt_auth_failed", "음성 서비스 인증에 실패했습니다", 502) from None
+        if exc.code == 429:
+            raise _EoSttError("stt_rate_limited", "음성 변환 요청이 많습니다. 잠시 후 다시 시도해 주세요", 503) from None
+        if exc.code == 413:
+            raise _EoSttError("audio_too_large", "음성이 너무 깁니다", 413) from None
+        msg = "음성을 변환하지 못했습니다" + (f" ({detail})" if detail else "")
+        raise _EoSttError("stt_failed", msg, 502) from None
+    except Exception:  # noqa: BLE001 — URLError/타임아웃 등
+        raise _EoSttError("stt_unavailable", "음성 서비스에 연결하지 못했습니다", 502) from None
+    if len(raw) > EVEN_OUTING_MAX_BYTES:
+        raise _EoSttError("stt_failed", "음성 변환 응답이 너무 큽니다", 502)
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        raise _EoSttError("stt_failed", "음성 변환 응답을 읽지 못했습니다", 502) from None
+    if isinstance(doc, dict):
+        text = doc.get("text")
+    elif isinstance(doc, str):
+        text = doc
+    else:
+        text = ""
+    return " ".join(str(text or "").split())
+
+
+def _eo_cors_headers(request: Request) -> dict:
+    """공개 엔드포인트용 헤더. ALLOWED_ORIGINS 밖의 origin은 * 로 허용한다."""
+    headers = {"Cache-Control": "no-store"}
+    origin = request.headers.get("origin")
+    if not (origin and origin in _origins):
+        headers["Access-Control-Allow-Origin"] = "*"
+    return headers
+
+
+def _eo_json_error(status_code: int, code: str, message: str, headers: dict, **extra) -> JSONResponse:
+    content = {"ok": False, "error": code, "message": message}
+    content.update(extra)
+    return JSONResponse(status_code=status_code, content=content, headers=headers)
+
+
+@app.post("/even-outing/voice-query")
+async def even_outing_voice_query(request: Request):
+    """Even G2 '오늘 갈 만한 곳' 음성 질의 — Whisper STT 후 조건 매칭."""
+    headers = _eo_cors_headers(request)
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    text = ""
+    audio_bytes: Optional[bytes] = None
+    audio_filename = "voice.wav"
+    audio_content_type = "audio/wav"
+    audio_format = ""
+    places_raw = None
+    has_audio_part = False
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        try:
+            form = await request.form()
+        except Exception:  # noqa: BLE001 — 깨진 multipart
+            return _eo_json_error(400, "invalid_request", "요청 형식을 읽지 못했습니다", headers)
+        upload = form.get("audio")
+        if upload is not None and hasattr(upload, "read"):
+            has_audio_part = True
+            try:
+                audio_bytes = await upload.read()
+            except Exception:  # noqa: BLE001
+                return _eo_json_error(400, "invalid_audio", "오디오를 읽지 못했습니다", headers)
+            audio_filename = str(getattr(upload, "filename", None) or "voice.wav")
+            audio_content_type = str(getattr(upload, "content_type", None) or "audio/wav")
+        ab64 = form.get("audio_base64")
+        if not has_audio_part and isinstance(ab64, str) and ab64.strip():
+            has_audio_part = True
+            try:
+                audio_bytes = base64.b64decode(ab64, validate=False)
+            except Exception:  # noqa: BLE001
+                return _eo_json_error(400, "invalid_audio", "audio_base64를 디코딩하지 못했습니다", headers)
+        t = form.get("text")
+        if isinstance(t, str):
+            text = " ".join(t.split())
+        f = form.get("format")
+        if isinstance(f, str):
+            audio_format = f.strip().lower()
+        p = form.get("places")
+        if isinstance(p, str) and p.strip():
+            try:
+                places_raw = json.loads(p)
+            except Exception:  # noqa: BLE001
+                return _eo_json_error(400, "invalid_places", "places는 JSON 배열이어야 합니다", headers)
+    else:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _eo_json_error(400, "invalid_json", "JSON 요청을 읽지 못했습니다", headers)
+        if not isinstance(body, dict):
+            return _eo_json_error(400, "invalid_request", "JSON 객체가 필요합니다", headers)
+        t = body.get("text")
+        if isinstance(t, str):
+            text = " ".join(t.split())
+        places_raw = body.get("places")
+        f = body.get("format")
+        if isinstance(f, str):
+            audio_format = f.strip().lower()
+        ab64 = body.get("audio_base64")
+        if isinstance(ab64, str) and ab64.strip():
+            has_audio_part = True
+            try:
+                audio_bytes = base64.b64decode(ab64, validate=False)
+            except Exception:  # noqa: BLE001
+                return _eo_json_error(400, "invalid_audio", "audio_base64를 디코딩하지 못했습니다", headers)
+            audio_filename = str(body.get("filename") or f"voice.{audio_format or 'wav'}")
+            audio_content_type = str(body.get("content_type") or "")
+
+    if has_audio_part:
+        if audio_bytes is None or not audio_bytes:
+            return _eo_json_error(400, "invalid_audio", "오디오가 비어 있습니다", headers)
+        if len(audio_bytes) > EVEN_OUTING_MAX_AUDIO_BYTES:
+            return _eo_json_error(413, "audio_too_large", "음성이 너무 깁니다", headers)
+        api_key = env("GROQ_API_KEY")
+        if not api_key:
+            return _eo_json_error(503, "stt_not_configured", "음성 서버 설정 대기 중", headers)
+        try:
+            text = _eo_groq_transcribe(audio_bytes, audio_filename, audio_content_type, audio_format, api_key)
+        except _EoSttError as exc:
+            return _eo_json_error(exc.status_code, exc.code, exc.message, headers)
+        if not text:
+            return _eo_json_error(422, "no_speech", "잘 못 들었어요. 다시 말해 주세요.", headers,
+                                  transcript="", heard="")
+        provider = "groq"
+    else:
+        if not text:
+            return _eo_json_error(400, "no_input", "audio 또는 text가 필요합니다", headers)
+        provider = "text"
+
+    if isinstance(places_raw, dict) and isinstance(places_raw.get("items"), list):
+        places_raw = places_raw["items"]
+    if isinstance(places_raw, list):
+        feed = {
+            "date": "",
+            "weekday": "",
+            "items": [it for it in places_raw if isinstance(it, dict)],
+            "source": "request",
+        }
+    elif places_raw is None:
+        feed = _eo_get_places_feed()
+    else:
+        return _eo_json_error(400, "invalid_places", "places는 장소 객체 배열이어야 합니다", headers)
+
+    payload = _eo_build_voice_response(text, feed, provider)
+    return JSONResponse(content=payload, headers=headers)
+
+
+def _eo_date_label(feed: Optional[dict], now_kst: datetime) -> str:
+    if feed:
+        parts = str(feed.get("date") or "").split("-")
+        if len(parts) == 3:
+            try:
+                label = f"{int(parts[1])}월 {int(parts[2])}일"
+                weekday = str(feed.get("weekday") or "").strip()
+                return label + (f" ({weekday})" if weekday else "")
+            except ValueError:
+                pass
+    return f"{now_kst.month}월 {now_kst.day}일 ({_EW_WEEKDAYS[now_kst.weekday()]})"
+
+
+def _eo_build_widget_response(feed: Optional[dict], now_kst: datetime, now_ts: float,
+                              offset: int = 0) -> dict:
+    """1분마다 다음 장소로 회전하는 '오늘 갈 만한 곳' Widget 응답(manifest responseMap 스키마)."""
+    date_label = _eo_date_label(feed, now_kst)
+    time_label = now_kst.strftime("%H:%M")
+    items = [it for it in ((feed or {}).get("items") or []) if isinstance(it, dict)]
+    if not items:
+        return {
+            "date": date_label,
+            "time": time_label,
+            "index": "1/1",
+            "title": "오늘 갈 만한 곳 준비 중",
+            "place": "잠시 후 다시 확인해 주세요",
+            "summary": "장소 목록을 불러오고 있습니다",
+        }
+    idx = (int(now_ts // 60) + int(offset)) % len(items)
+    item = items[idx]
+    card_cols = _EW_CARD_TEXT_WIDTH / _EW_FONT_PX      # 16
+    exp_cols = _EW_EXP_TEXT_WIDTH / _EW_FONT_PX        # 26.4
+    title = _ew_fit(str(item.get("shortTitle") or item.get("title") or ""), card_cols - 1, 2)
+    title = _ew_fit(title, exp_cols - 1.4, 2)
+    place = _ew_fit(str(item.get("place") or ""), card_cols - 1, 2)
+    place = _ew_fit(place, exp_cols - 1.4, 1)
+    summary = _ew_fit(str(item.get("blurb") or item.get("note") or ""), card_cols - 1, 3)
+    summary = _ew_fit(summary, exp_cols - 1.4, 3)
+    return {
+        "date": date_label,
+        "time": time_label,
+        "index": f"{idx + 1}/{len(items)}",
+        "title": title,
+        "place": place,
+        "summary": summary,
+    }
+
+
+@app.get("/even-outing-widget")
+def even_outing_widget(request: Request, offset: int = 0):
+    """'오늘 갈 만한 곳' Even G2 Widget용 공개 JSON (1분마다 다음 장소로 회전)."""
+    now_ts = time.time()
+    now_kst = _ew_kst_now()
+    feed = _eo_get_places_feed(now_ts)
+    payload = _eo_build_widget_response(feed, now_kst, now_ts, offset)
+    return JSONResponse(content=payload, headers=_eo_cors_headers(request))
 
 
 # ---------------------------------------------------------------- 공개 카운터

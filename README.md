@@ -22,6 +22,8 @@
 | POST | `/api/chat/summarize` | 세션 | 대화 전문을 뮤즈에게 요약 요청 (pending 전달) |
 | GET | `/api/public/guide-downloads` | — | 설치 가이드 PDF 다운로드 누적·오늘 수 (공개 카운터) |
 | POST | `/api/public/guide-downloads` | — | 다운로드 1회 집계 (`total`·KST 날짜별 +1, 분당 상한) |
+| POST | `/even-outing/voice-query` | — | Even G2 '오늘 갈 만한 곳' 음성 질의 — multipart `audio`(WAV 16kHz mono s16le) 또는 JSON `text`/`audio_base64` → Groq Whisper(`whisper-large-v3-turbo`, `ko`) STT → 조건 매칭. `GROQ_API_KEY` 미설정 + 오디오면 503 `stt_not_configured` |
+| GET | `/even-outing-widget` | — | Even G2 '오늘 갈 만한 곳' Widget — 1분마다 다음 장소(`1/5 → … → 5/5`)로 회전. 소스 `Even-Outing/places.json` 5분 캐시, 404/실패 시 내장 2026-12-26 5곳 폴백 |
 | POST | `/api/chat/upload` | 세션/API 키 | 파일 업로드 (multipart). 사진 10MB·영상 50MB·파일 20MB, Neon attachments 테이블 영구 저장 |
 | GET | `/api/chat/attachment/{id}?t=토큰` | 세션/API 키/서명 토큰 | 첨부 서빙 (사진·영상 inline, 파일 다운로드) |
 | DELETE | `/api/chat/attachment/{id}` | 세션/API 키 | 첨부 삭제 |
@@ -41,6 +43,20 @@
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
 - `ALLOWED_ORIGINS` — 대시보드 주소 (CORS)
 - `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
+- `GROQ_API_KEY` — Groq Whisper STT 키 (`/even-outing/voice-query` 음성 변환용, 선택. 없으면 오디오 요청에 503 `stt_not_configured`, 텍스트 질의는 정상 동작)
+
+## Even G2 '오늘 갈 만한 곳' 음성 질의
+
+`POST /even-outing/voice-query` (공개, CORS `*`, `Cache-Control: no-store`)
+
+- multipart/form-data: `audio` 파일(WAV 16kHz mono s16le) + 선택 `format`·`places`
+- JSON: `{"audio_base64": "...", "format": "wav", "places": [...]}` 또는 텍스트 직접 질의 `{"text": "실내 무료 추천해줘"}`
+- 오디오 + `GROQ_API_KEY` 설정 시 Groq Whisper(`https://api.groq.com/openai/v1/audio/transcriptions`, 모델 `whisper-large-v3-turbo`, `language=ko`)로 전사 후 한국어 조건 매칭:
+  - 실내/따뜻/추워/안추운 → `indoor: true` · 야외/밤/야간/빛/축제 → `outdoor`·`night` · 무료/공짜/돈안드는 → `free: true`
+  - 공연/뮤지컬/쇼 → 공연 · 전시/박물관/과학관 → 전시·체험 · 근처/화곡/목동/강서/양천 → 인근 우선 정렬
+- 응답: `{"ok": true, "transcript", "filter", "count", "items": [...], "matched_ids", "conditions", "message", "provider", "source"}`
+- 장소 데이터: 요청 `places` 배열 → 없으면 `https://ipudding1986-eng.github.io/Even-Outing/places.json` 5분 캐시 → 404/실패 시 내장 2026-12-26 기본 5곳 폴백
+- `GET /even-outing-widget`: 1분마다 다음 장소로 회전하는 Widget JSON (`date`, `time`, `index`, `title`, `place`, `summary`, KST `HH:MM`)
 
 ## 테스트
 
