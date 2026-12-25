@@ -40,6 +40,7 @@ from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, Uplo
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
+from starlette.concurrency import run_in_threadpool
 
 AGENTS = ("muse", "pickle", "rok", "click", "butjjang", "bird", "gemini", "claude", "gpt", "nabdori")
 NAMES = {"web": "대표님", "muse": "졸리", "pickle": "피클", "rok": "록비서",
@@ -622,7 +623,12 @@ class _EvenOutingPreflightMiddleware:
     이 두 경로만 * 로 연다(다른 API의 CORS 설정은 그대로 둔다).
     """
 
-    _PATHS = {"/even-outing/voice-query": "POST, OPTIONS", "/even-outing-widget": "GET, OPTIONS"}
+    _PATHS = {
+        "/even-outing/voice-query": "POST, OPTIONS",
+        "/even-outing-widget": "GET, OPTIONS",
+        "/rokid/ask": "POST, OPTIONS",
+        "/rokid/board": "GET, OPTIONS",
+    }
 
     def __init__(self, app):
         self.app = app
@@ -634,7 +640,7 @@ class _EvenOutingPreflightMiddleware:
                 headers = [
                     (b"access-control-allow-origin", b"*"),
                     (b"access-control-allow-methods", allow_methods.encode("ascii")),
-                    (b"access-control-allow-headers", b"Content-Type"),
+                    (b"access-control-allow-headers", b"Content-Type, X-Rokid-Key, Authorization"),
                     (b"access-control-max-age", b"600"),
                     (b"cache-control", b"no-store"),
                     (b"content-length", b"0"),
@@ -1776,6 +1782,497 @@ def even_outing_widget(request: Request, offset: int = 0):
     feed = _eo_get_places_feed(now_ts)
     payload = _eo_build_widget_response(feed, now_kst, now_ts, offset)
     return JSONResponse(content=payload, headers=_eo_cors_headers(request))
+
+
+# ---------------------------------------------------------------- Rokid AI 글래스 하이브리드 엔드포인트
+# Rokid AI Glasses(YodaOS-Sprite, 480×640 단색) 단독 앱이 직접 호출하는 엔드포인트.
+# GET  /rokid/board : 안경 홈 화면용 초경량 공개 JSON (KST 시각·날짜, 뉴스 헤드라인 3건, 갈 만한 곳 2곳)
+#                     news·outings 는 안경 앱이 한 줄씩 그대로 그리는 문자열 배열이다.
+# POST /rokid/ask   : JSON {text?, audio_b64?, mime_type?} 또는 multipart(audio 파일 또는 audio_b64 + text)
+#   → 오디오면 Groq Whisper(whisper-large-v3-turbo, ko) STT → 한국어 의도 라우팅
+#     · delegated : 피클 업무 위임 → AI 비서실 /api/chat/send 저장 로직(chat_send)을 재사용해
+#                   pickle 앞 pending 으로 기록 (DB 오류가 나도 500 대신 안내 메시지로 안전 응답)
+#     · news      : 오늘 Even news.json 상위 3건 요약 (기존 5분 캐시 재사용)
+#     · outing    : 오늘 갈 만한 곳 조건 매칭 요약 (기존 places 데이터 5분 캐시/내장 폴백)
+#     · instant   : Groq Chat Completions 즉답 (스마트 안경용 2문장·80자 시스템 프롬프트)
+# 표준 라이브러리만 사용한다(urllib.request, base64, hmac, time, re).
+# ROKID_APP_KEY 가 설정된 경우에만 X-Rokid-Key / Authorization: Bearer 를 검사한다
+# (미설정 시 테스트·초기 연동 편의를 위해 통과).
+
+ROKID_BOARD_NEWS_LIMIT = 3
+ROKID_BOARD_OUTING_LIMIT = 2
+ROKID_MAX_AUDIO_BYTES = 10 * 1024 * 1024
+ROKID_MAX_TEXT_LEN = 1000
+ROKID_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+ROKID_CHAT_TIMEOUT = 12
+# /v1/models 에서 확인되는 빠른 모델을 앞에 둔다. 키·카탈로그에 따라 모델이 없을 수 있어 순서대로 폴백.
+ROKID_CHAT_MODELS = (
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
+ROKID_SYSTEM_PROMPT = (
+    "스마트 안경용 비서입니다. 한국어로 2문장 이내, 80자 내외로 핵심만 짧고 친근하게 답하세요. "
+    "마크다운, 이모지, 목록 기호 없이 음성으로 읽기 좋은 문장으로만 답하세요. "
+    "날씨·주가처럼 실시간 확인이 필요한 정보는 추측하지 말고 확인할 수 없다고 짧게 말하세요. "
+    "뉴스는 '뉴스 보여줘', 갈 만한 곳은 '갈 만한 곳 알려줘'라고 물으면 브리핑해 준다고 안내하세요."
+)
+ROKID_DELEGATED_REPLY = "비서실에 접수했어요. 5분 내로 피클이 확인해서 처리할게요."
+ROKID_DELEGATED_PREFIX = "[로키드 안경] "
+
+# 위임 신호(우선) → 뉴스 → 갈 만한 곳 → 일반 질문 순으로 판단한다.
+_ROKID_RE_DELEGATED = re.compile(
+    r"피클|비서실|메모|기억|예약|메일|일정\s*잡아|보내\s*(?:줘|줄래|주세요)|"
+    r"리마인드|알림\s*(?:걸어|해)|기록해|저장해|잊지\s*말|전해\s*줘|챙겨\s*줘|등록해|올려\s*줘"
+)
+_ROKID_RE_NEWS = re.compile(r"뉴스|브리핑|소식")
+_ROKID_RE_OUTING = re.compile(r"갈\s*만한|갈만한|나들이|행사|어디\s*갈|갈\s*곳|놀\s*거리")
+
+_ROKID_STT_ANSWERS = {
+    "stt_auth_failed": "음성 인식 설정을 확인하고 있어요. 잠시 후 다시 말해 주세요.",
+    "stt_rate_limited": "음성 요청이 많아요. 잠시 후 다시 말해 주세요.",
+    "audio_too_large": "말이 너무 길었어요. 짧게 다시 말해 주세요.",
+    "stt_unavailable": "음성 서버에 연결하지 못했어요. 잠시 후 다시 말해 주세요.",
+    "stt_failed": "잘 못 들었어요. 다시 말해 주세요.",
+}
+
+
+class _RkChatError(Exception):
+    def __init__(self, code: str, message: str, status_code: int):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+def _rk_short(text, limit: int) -> str:
+    t = " ".join(str(text or "").split())
+    if len(t) <= limit:
+        return t
+    return t[: max(1, limit - 1)].rstrip(" ,·.") + "…"
+
+
+def _rk_first_sentence(text) -> str:
+    t = " ".join(str(text or "").split())
+    if not t:
+        return ""
+    m = re.match(r"^(.+?[.!?。])(?:\s|$)", t)
+    return m.group(1) if m else t
+
+
+def _rk_date_label(now_kst: datetime) -> str:
+    return f"{now_kst.month}월 {now_kst.day}일 ({_EW_WEEKDAYS[now_kst.weekday()]})"
+
+
+def _rk_build_board(news_feed: Optional[dict], outing_feed: Optional[dict], now_kst: datetime) -> dict:
+    """안경 홈 화면 보드. news·outings 는 한 줄씩 그리는 문자열 배열이다."""
+    news: list[str] = []
+    for it in ((news_feed or {}).get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        title = " ".join(str(it.get("title") or "").split())
+        if not title:
+            continue
+        news.append(_rk_short(title, 48))
+        if len(news) >= ROKID_BOARD_NEWS_LIMIT:
+            break
+    outings: list[str] = []
+    for it in ((outing_feed or {}).get("items") or []):
+        if not isinstance(it, dict):
+            continue
+        title = " ".join(str(it.get("shortTitle") or it.get("title") or "").split())
+        if not title:
+            continue
+        summary = _rk_first_sentence(it.get("blurb") or it.get("note") or "")
+        line = f"{title} · {summary}" if summary else title
+        outings.append(_rk_short(line, 60))
+        if len(outings) >= ROKID_BOARD_OUTING_LIMIT:
+            break
+    return {
+        "time": now_kst.strftime("%H:%M"),
+        "date": _rk_date_label(now_kst),
+        "news": news,
+        "outings": outings,
+        "status": "ready",
+    }
+
+
+def _rk_authorized(request: Request) -> bool:
+    """ROKID_APP_KEY 가 설정된 경우에만 X-Rokid-Key / Authorization: Bearer 를 검사한다.
+    미설정이면 통과(테스트·초기 연동 편의). 운영에서 키를 넣으면 그때부터 강제된다."""
+    expected = env("ROKID_APP_KEY")
+    if not expected:
+        return True
+    supplied = (request.headers.get("x-rokid-key") or "").strip()
+    if not supplied:
+        auth = request.headers.get("authorization") or ""
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+
+def _rk_clean_answer(text) -> str:
+    t = str(text or "").strip()
+    t = re.sub(r"^```.*?```$", "", t, flags=re.S).strip()
+    t = t.replace("**", "").replace("__", "").replace("`", "")
+    t = re.sub(r"(?m)^\s*(?:[-*•]|\d+[.)])\s+", "", t)
+    t = re.sub(r"\s+", " ", t).strip()
+    return t.strip("\"'“”‘’ ")
+
+
+def _rk_chat_model_candidates() -> list[str]:
+    preferred = env("ROKID_GROQ_MODEL")
+    candidates = ([preferred] if preferred else []) + list(ROKID_CHAT_MODELS)
+    return list(dict.fromkeys(candidates))
+
+
+def _rk_groq_chat(question: str, api_key: str) -> tuple[str, str]:
+    """Groq Chat Completions 즉답. (answer, model) 반환. 실패 시 _RkChatError."""
+    last_error: Optional[_RkChatError] = None
+    for model in _rk_chat_model_candidates():
+        is_oss = "gpt-oss" in model
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": ROKID_SYSTEM_PROMPT},
+                {"role": "user", "content": question},
+            ],
+            "temperature": 0.4,
+            "max_tokens": 400 if is_oss else 180,
+        }
+        if is_oss:
+            payload["reasoning_effort"] = "low"  # 추론 모델: 짧은 즉답을 위해 최소 추론
+        request = urllib.request.Request(
+            ROKID_CHAT_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "ai-office-relay-rokid/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=ROKID_CHAT_TIMEOUT) as resp:
+                raw = resp.read(EVEN_OUTING_MAX_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            try:
+                exc.read(2048)
+            except Exception:  # noqa: BLE001
+                pass
+            if exc.code in (401, 403):
+                raise _RkChatError("llm_auth_failed", "AI 답변 서비스 인증에 실패했어요", 502) from None
+            if exc.code == 429:
+                last_error = _RkChatError("llm_rate_limited", "질문이 많아요. 잠시 후 다시 물어봐 주세요.", 503)
+            else:
+                last_error = _RkChatError("llm_failed", "지금은 답을 못 가져왔어요. 잠시 후 다시 물어봐 주세요.", 502)
+            continue  # 모델 없음·과부하 → 다음 모델로 한 번 더 시도
+        except Exception:  # noqa: BLE001 — URLError/타임아웃 등 네트워크 장애
+            raise _RkChatError("llm_unavailable", "AI 답변 서버에 연결하지 못했어요. 잠시 후 다시 물어봐 주세요.", 502) from None
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+            content = doc["choices"][0]["message"].get("content") or ""
+        except Exception:  # noqa: BLE001
+            last_error = _RkChatError("llm_failed", "지금은 답을 못 가져왔어요. 잠시 후 다시 물어봐 주세요.", 502)
+            continue
+        answer = _rk_clean_answer(content)
+        if answer:
+            return answer, model
+        last_error = _RkChatError("llm_failed", "지금은 답을 못 가져왔어요. 잠시 후 다시 물어봐 주세요.", 502)
+    raise last_error or _RkChatError("llm_failed", "지금은 답을 못 가져왔어요. 잠시 후 다시 물어봐 주세요.", 502)
+
+
+def _rk_news_answer(news_feed: Optional[dict]) -> tuple[str, list[dict]]:
+    items = [it for it in ((news_feed or {}).get("items") or []) if isinstance(it, dict)]
+    top = [it for it in items if str(it.get("title") or "").strip()][:ROKID_BOARD_NEWS_LIMIT]
+    if not top:
+        return "지금은 뉴스를 불러오지 못했어요. 잠시 후 다시 물어봐 주세요.", []
+    ordinals = ("첫째", "둘째", "셋째")
+    parts = [f"{ordinals[i]}, {_rk_short(it.get('title') or '', 50)}" for i, it in enumerate(top)]
+    answer = "오늘 주요 뉴스예요. " + ". ".join(parts) + "."
+    extra = [{
+        "title": _rk_short(it.get("title") or "", 80),
+        "summary": _rk_short(it.get("summary") or "", 120),
+    } for it in top]
+    return answer, extra
+
+
+def _rk_outing_answer(text: str, outing_feed: Optional[dict]) -> tuple[str, list[dict]]:
+    items = [it for it in ((outing_feed or {}).get("items") or []) if isinstance(it, dict)]
+    cond = _eo_parse_conditions(text)
+    matched = [it for _idx, it in _eo_match_items(items, cond)]
+    label = _eo_filter_label(cond)
+
+    def headline(it: dict) -> str:
+        title = " ".join(str(it.get("shortTitle") or it.get("title") or "").split())
+        place = " ".join(str(it.get("place") or "").split())
+        return f"{title}, {place}" if place else title
+
+    if not matched:
+        top = items[:ROKID_BOARD_OUTING_LIMIT]
+        if not top:
+            return "지금은 갈 만한 곳을 불러오지 못했어요. 잠시 후 다시 물어봐 주세요.", []
+        parts = [f"{label} 조건에 맞는 곳은 없어요. 대신 오늘은 {headline(top[0])}."]
+    else:
+        top = matched[:ROKID_BOARD_OUTING_LIMIT]
+        lead = "오늘 갈 만한 곳이에요" if label == "전체" else f"{label} 기준으로는"
+        parts = [f"{lead}. {headline(top[0])}."]
+    first_blurb = _rk_first_sentence(top[0].get("blurb") or top[0].get("note") or "")
+    if first_blurb:
+        parts.append(first_blurb if first_blurb.endswith((".", "!", "?", "。")) else first_blurb + ".")
+    if len(top) > 1:
+        parts.append(f"그리고 {headline(top[1])}도 있어요.")
+    answer = " ".join(parts)
+    extra = [{
+        "title": " ".join(str(it.get("title") or it.get("shortTitle") or "").split()),
+        "place": " ".join(str(it.get("place") or "").split()),
+        "summary": " ".join(str(it.get("blurb") or it.get("note") or "").split()),
+        "link": str(it.get("link") or ""),
+    } for it in top]
+    return answer, extra
+
+
+def _rk_delegate_to_office(transcript: str) -> Optional[str]:
+    """피클 업무 위임: AI 비서실 chat_send 저장 로직을 그대로 써서 대표님 메시지와
+    pickle 앞 pending 을 만든다. 저장이 실패하면 메모리 상태를 되돌리고 예외를 올린다."""
+    message = (ROKID_DELEGATED_PREFIX + transcript).strip()[:8000]
+    state = store.state
+    _ensure_state(state)
+    with store.lock:
+        prev_items_len = len(state["items"])
+        prev_next_seq = state["next_seq"]
+        prev_meetings = set(state["meetings"].keys())
+    try:
+        result = chat_send(SendIn(message=message, target="pickle", participants=["pickle"]),
+                           email="rokid-glasses")
+    except Exception:  # noqa: BLE001 — HTTPException 포함
+        with store.lock:
+            del state["items"][prev_items_len:]
+            state["next_seq"] = prev_next_seq
+            for mid in [m for m in state["meetings"] if m not in prev_meetings]:
+                del state["meetings"][mid]
+        raise
+    return result.get("meeting_id")
+
+
+def _rk_audio_format(mime_type: str, fmt: str = "") -> str:
+    """mime_type/format → Whisper 업로드 확장자. 모르면 빈 문자열(파일명·기본 wav 폴백)."""
+    f = str(fmt or "").strip().lower().lstrip(".")
+    if f in EVEN_OUTING_AUDIO_TYPES:
+        return f
+    m = str(mime_type or "").split(";")[0].strip().lower()
+    aliases = {
+        "audio/x-wav": "wav", "audio/wave": "wav", "audio/vnd.wave": "wav",
+        "audio/mp3": "mp3", "audio/x-m4a": "m4a", "audio/m4a": "m4a", "audio/x-flac": "flac",
+    }
+    if m in aliases:
+        return aliases[m]
+    for key, (mime, _ext) in EVEN_OUTING_AUDIO_TYPES.items():
+        if m == mime:
+            return key
+    return ""
+
+
+def _rk_payload(ok: bool, mode: str, transcript: str, answer: str, t0: float,
+                provider: str, **extra) -> dict:
+    payload = {
+        "ok": bool(ok),
+        "mode": mode,
+        "transcript": transcript,
+        "answer": answer,
+        "latency_ms": int(round((time.perf_counter() - t0) * 1000)),
+        "provider": provider,
+    }
+    payload.update(extra)
+    return payload
+
+
+def _rk_error_json(headers: dict, t0: float, status_code: int, code: str, answer: str,
+                   mode: str = "instant", provider: str = "cache",
+                   transcript: str = "", **extra) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=_rk_payload(False, mode, transcript, answer, t0, provider,
+                            error=code, detail=answer, **extra),
+        headers=headers,
+    )
+
+
+@app.get("/rokid/board")
+def rokid_board(request: Request):
+    """Rokid AI 글래스 홈 화면용 공개 보드 (시계·날짜·뉴스 3건·갈 만한 곳 2곳)."""
+    now_kst = _ew_kst_now()
+    news_feed = _ew_get_feed()
+    outing_feed = _eo_get_places_feed()
+    payload = _rk_build_board(news_feed, outing_feed, now_kst)
+    return JSONResponse(content=payload, headers=_eo_cors_headers(request))
+
+
+@app.post("/rokid/ask")
+async def rokid_ask(request: Request):
+    """Rokid AI 글래스 하이브리드 질의 — STT → 의도 라우팅(위임·뉴스·갈 만한 곳·즉답)."""
+    t0 = time.perf_counter()
+    headers = _eo_cors_headers(request)
+    if not _rk_authorized(request):
+        return _rk_error_json(headers, t0, 401, "auth_failed", "안경 인증 키가 필요해요.")
+    try:
+        rate_limit(request)  # 공개 엔드포인트의 Groq 비용 보호
+    except HTTPException:
+        return _rk_error_json(headers, t0, 429, "rate_limited", "질문이 너무 많아요. 잠시 후 다시 물어봐 주세요.")
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    text = ""
+    audio_bytes: Optional[bytes] = None
+    audio_filename = "voice.wav"
+    audio_mime = ""
+    audio_format = ""
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        try:
+            form = await request.form()
+        except Exception:  # noqa: BLE001 — 깨진 multipart
+            return _rk_error_json(headers, t0, 400, "invalid_request", "요청을 읽지 못했어요. 다시 말해 주세요.")
+        upload = form.get("audio")
+        if upload is None:
+            upload = form.get("file")
+        if upload is not None and hasattr(upload, "read"):
+            try:
+                audio_bytes = await upload.read()
+            except Exception:  # noqa: BLE001
+                return _rk_error_json(headers, t0, 400, "invalid_audio", "녹음을 읽지 못했어요. 다시 말해 주세요.")
+            audio_filename = str(getattr(upload, "filename", None) or "voice.wav")
+            audio_mime = str(getattr(upload, "content_type", None) or "")
+        t = form.get("text")
+        if isinstance(t, str):
+            text = " ".join(t.split())
+        m = form.get("mime_type") or form.get("content_type")
+        if isinstance(m, str) and m.strip():
+            audio_mime = m.strip()
+        f = form.get("format")
+        if isinstance(f, str):
+            audio_format = f.strip().lower()
+        if audio_bytes is None:
+            ab64 = form.get("audio_b64") or form.get("audio_base64")
+            if isinstance(ab64, str) and ab64.strip():
+                try:
+                    audio_bytes = base64.b64decode(ab64, validate=False)
+                except Exception:  # noqa: BLE001
+                    return _rk_error_json(headers, t0, 400, "invalid_audio", "녹음을 읽지 못했어요. 다시 말해 주세요.")
+                audio_filename = f"voice.{audio_format or 'wav'}"
+    else:
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _rk_error_json(headers, t0, 400, "invalid_json", "요청을 읽지 못했어요. 다시 말해 주세요.")
+        if not isinstance(body, dict):
+            return _rk_error_json(headers, t0, 400, "invalid_request", "요청을 읽지 못했어요. 다시 말해 주세요.")
+        t = body.get("text")
+        if isinstance(t, str):
+            text = " ".join(t.split())
+        m = body.get("mime_type") or body.get("content_type")
+        if isinstance(m, str):
+            audio_mime = m.strip()
+        f = body.get("format")
+        if isinstance(f, str):
+            audio_format = f.strip().lower()
+        ab64 = body.get("audio_b64") or body.get("audio_base64")
+        if isinstance(ab64, str) and ab64.strip():
+            try:
+                audio_bytes = base64.b64decode(ab64, validate=False)
+            except Exception:  # noqa: BLE001
+                return _rk_error_json(headers, t0, 400, "invalid_audio", "녹음을 읽지 못했어요. 다시 말해 주세요.")
+            audio_filename = str(body.get("filename") or f"voice.{audio_format or 'wav'}")
+            if not audio_mime:
+                audio_mime = str(body.get("content_type") or "")
+
+    text = text.strip()[:ROKID_MAX_TEXT_LEN]
+    transcript = ""
+
+    if audio_bytes:
+        if len(audio_bytes) > ROKID_MAX_AUDIO_BYTES:
+            return _rk_error_json(headers, t0, 413, "audio_too_large", "말이 너무 길었어요. 짧게 다시 말해 주세요.")
+        api_key = env("GROQ_API_KEY") or env("GROQ_WHISPER_API_KEY")
+        if not api_key:
+            return _rk_error_json(headers, t0, 503, "stt_not_configured",
+                                  "지금은 음성 인식을 쓰기 어려워요. 글로 물어봐 주세요.")
+        stt_format = _rk_audio_format(audio_mime, audio_format)
+        try:
+            transcript = await run_in_threadpool(
+                _eo_groq_transcribe, audio_bytes, audio_filename,
+                audio_mime or "audio/wav", stt_format, api_key,
+            )
+        except _EoSttError as exc:
+            if not text:  # 글이 함께 들어왔으면 글로 처리한다
+                return _rk_error_json(
+                    headers, t0, exc.status_code, exc.code,
+                    _ROKID_STT_ANSWERS.get(exc.code, "잘 못 들었어요. 다시 말해 주세요."),
+                    provider="groq",
+                )
+        transcript = " ".join(str(transcript or "").split())[:ROKID_MAX_TEXT_LEN] or text
+    else:
+        transcript = text
+
+    if not transcript:
+        return _rk_error_json(headers, t0, 422, "no_speech", "잘 못 들었어요. 다시 말해 주세요.")
+
+    # 1) 피클 업무 위임 → AI 비서실 기록
+    if _ROKID_RE_DELEGATED.search(transcript):
+        try:
+            meeting_id = await run_in_threadpool(_rk_delegate_to_office, transcript)
+        except Exception:  # noqa: BLE001 — 내부 DB 오류도 500 대신 안내 메시지로 안전 응답
+            return JSONResponse(
+                status_code=200,
+                content=_rk_payload(False, "delegated", transcript,
+                                    "지금은 비서실 연결이 원활하지 않아요. 잠시 후 다시 말해 주세요.",
+                                    t0, "ai-office", error="delegation_failed",
+                                    detail="지금은 비서실 연결이 원활하지 않아요. 잠시 후 다시 말해 주세요."),
+                headers=headers,
+            )
+        return JSONResponse(
+            content=_rk_payload(True, "delegated", transcript, ROKID_DELEGATED_REPLY,
+                                t0, "ai-office", meeting_id=meeting_id),
+            headers=headers,
+        )
+
+    # 2) 뉴스 질문 → 오늘 Even news.json 상위 3건
+    if _ROKID_RE_NEWS.search(transcript):
+        feed = await run_in_threadpool(_ew_get_feed)
+        answer, news_items = _rk_news_answer(feed)
+        return JSONResponse(
+            content=_rk_payload(True, "news", transcript, answer, t0, "cache", items=news_items),
+            headers=headers,
+        )
+
+    # 3) 갈 만한 곳 → 오늘 갈 만한 곳 데이터 매칭
+    if _ROKID_RE_OUTING.search(transcript):
+        feed = await run_in_threadpool(_eo_get_places_feed)
+        answer, places = _rk_outing_answer(transcript, feed)
+        return JSONResponse(
+            content=_rk_payload(True, "outing", transcript, answer, t0, "cache", items=places),
+            headers=headers,
+        )
+
+    # 4) 일반 질문 → Groq Chat Completions 즉답
+    api_key = env("GROQ_API_KEY") or env("GROQ_WHISPER_API_KEY")
+    if not api_key:
+        return _rk_error_json(headers, t0, 503, "llm_not_configured",
+                              "지금은 답변 기능을 준비 중이에요. 잠시 후 다시 물어봐 주세요.",
+                              mode="instant", provider="groq", transcript=transcript)
+    try:
+        answer, model = await run_in_threadpool(_rk_groq_chat, transcript, api_key)
+    except _RkChatError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=_rk_payload(False, "instant", transcript, exc.message, t0, "groq",
+                                error=exc.code, detail=exc.message),
+            headers=headers,
+        )
+    return JSONResponse(
+        content=_rk_payload(True, "instant", transcript, answer, t0, "groq", model=model),
+        headers=headers,
+    )
 
 
 # ---------------------------------------------------------------- 공개 카운터

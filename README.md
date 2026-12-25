@@ -24,6 +24,8 @@
 | POST | `/api/public/guide-downloads` | — | 다운로드 1회 집계 (`total`·KST 날짜별 +1, 분당 상한) |
 | POST | `/even-outing/voice-query` | — | Even G2 '오늘 갈 만한 곳' 음성 질의 — multipart `audio`(WAV 16kHz mono s16le) 또는 JSON `text`/`audio_base64` → Groq Whisper(`whisper-large-v3-turbo`, `ko`) STT → 조건 매칭. `GROQ_API_KEY` 미설정 + 오디오면 503 `stt_not_configured` |
 | GET | `/even-outing-widget` | — | Even G2 '오늘 갈 만한 곳' Widget — 1분마다 다음 장소(`1/5 → … → 5/5`)로 회전. 소스 `Even-Outing/places.json` 5분 캐시, 404/실패 시 내장 2026-12-26 5곳 폴백 |
+| GET | `/rokid/board` | — | Rokid AI 글래스 홈 화면 보드(공개, `Cache-Control: no-store`) — KST `time`·`date`, `news`(Even news.json 상위 3개 헤드라인), `outings`(오늘 갈 만한 곳 상위 2곳 제목·한 줄 요약), `status: "ready"` |
+| POST | `/rokid/ask` | (선택) `X-Rokid-Key` | Rokid 하이브리드 질의 — 오디오(`audio_b64`/multipart)면 Groq Whisper STT 후 `delegated`(피클 업무 위임→AI 비서실 pending)·`news`·`outing`·`instant`(Groq Chat Completions 즉답)으로 라우팅 |
 | POST | `/api/chat/upload` | 세션/API 키 | 파일 업로드 (multipart). 사진 10MB·영상 50MB·파일 20MB, Neon attachments 테이블 영구 저장 |
 | GET | `/api/chat/attachment/{id}?t=토큰` | 세션/API 키/서명 토큰 | 첨부 서빙 (사진·영상 inline, 파일 다운로드) |
 | DELETE | `/api/chat/attachment/{id}` | 세션/API 키 | 첨부 삭제 |
@@ -43,7 +45,9 @@
 - `ALLOWED_EMAILS` — 로그인 허용 이메일 (콤마 구분)
 - `ALLOWED_ORIGINS` — 대시보드 주소 (CORS)
 - `DATABASE_URL` — Neon Postgres 연결 문자열 (선택, 없으면 파일 폴백)
-- `GROQ_API_KEY` — Groq Whisper STT 키 (`/even-outing/voice-query` 음성 변환용, 선택. 없으면 오디오 요청에 503 `stt_not_configured`, 텍스트 질의는 정상 동작)
+- `GROQ_API_KEY` — Groq Whisper STT·Chat Completions 키 (`/even-outing/voice-query` 음성 변환, `/rokid/ask` 음성 인식·즉답용, 선택. 없으면 오디오 요청에 503 `stt_not_configured`, 즉답에 503 `llm_not_configured`, 텍스트 뉴스·아웃팅 질의는 정상 동작)
+- `ROKID_APP_KEY` — Rokid 안경 인증 키(선택). 설정된 경우에만 `/rokid/ask`가 `X-Rokid-Key` 또는 `Authorization: Bearer` 헤더를 검사한다. 미설정 시 통과(테스트·초기 연동 편의)
+- `ROKID_GROQ_MODEL` — `/rokid/ask` 즉답에 먼저 시도할 Groq 모델 지정(선택). 미설정 시 `openai/gpt-oss-20b` → `qwen/qwen3.8-27b` → `llama-3.3-70b-versatile` → `llama-3.1-8b-instant` 순 폴백
 
 ## Even G2 '오늘 갈 만한 곳' 음성 질의
 
@@ -57,6 +61,23 @@
 - 응답: `{"ok": true, "transcript", "filter", "count", "items": [...], "matched_ids", "conditions", "message", "provider", "source"}`
 - 장소 데이터: 요청 `places` 배열 → 없으면 `https://ipudding1986-eng.github.io/Even-Outing/places.json` 5분 캐시 → 404/실패 시 내장 2026-12-26 기본 5곳 폴백
 - `GET /even-outing-widget`: 1분마다 다음 장소로 회전하는 Widget JSON (`date`, `time`, `index`, `title`, `place`, `summary`, KST `HH:MM`)
+
+## Rokid AI 글래스 하이브리드 엔드포인트
+
+Rokid AI Glasses(YodaOS-Sprite, 480×640 단색) 단독 앱이 직접 호출한다. 표준 라이브러리만 사용, 공개 CORS(`*`), `Cache-Control: no-store`.
+
+- `GET /rokid/board` → `{"time": "08:30", "date": "12월 26일 (토)", "news": ["헤드라인1", ...], "outings": ["장소 제목 · 한 줄 요약", ...], "status": "ready"}`
+  - `news`: Even `news.json` 5분 캐시의 상위 3개 헤드라인(문자열)
+  - `outings`: 오늘 갈 만한 곳 데이터 상위 2곳(문자열, 제목 + 첫 문장 요약)
+- `POST /rokid/ask` — JSON `{"text": "..."}` 또는 `{"audio_b64": "...", "mime_type": "audio/wav"}` (`audio_base64` 별칭, multipart `audio` 파일도 가능)
+  - 오디오가 있으면 Groq Whisper(`whisper-large-v3-turbo`, `language=ko`)로 한국어 전사
+  - 의도 라우팅(우선순위):
+    1. `delegated` — `피클`·`비서실`·`메모`·`기억`·`예약`·`메일`·`일정 잡아`·`보내줘` 등 → `/api/chat/send`의 `chat_send` 로직을 재사용해 `[로키드 안경] <문장>`을 대표님 메시지로 저장하고 `pickle` 앞 pending 생성. 안경엔 `"비서실에 접수했어요. 5분 내로 피클이 확인해서 처리할게요."` 반환. 내부 저장이 실패해도 500 대신 200 `{ok: false, error: "delegation_failed"}` 안내 메시지
+    2. `news` — `뉴스`·`브리핑`·`소식` → 오늘 뉴스 상위 3건 요약(`provider: "cache"`)
+    3. `outing` — `갈 만한`·`나들이`·`행사`·`어디 갈` 등 → 오늘 갈 만한 곳 조건 매칭 요약(`provider: "cache"`)
+    4. `instant` — 그 외 일반 질문 → Groq Chat Completions(`openai/gpt-oss-20b` 우선, `provider: "groq"`). 시스템 프롬프트로 2문장·80자 내외 한국어 즉답
+  - 응답: `{"ok", "mode", "transcript", "answer", "latency_ms", "provider", ...}` (`provider`: `groq` | `cache` | `ai-office`). 오류에는 `error` 코드와 `detail`·`answer` 안내 문구
+  - `ROKID_APP_KEY` 가 설정된 경우에만 `X-Rokid-Key` / `Authorization: Bearer` 검사
 
 ## 테스트
 
