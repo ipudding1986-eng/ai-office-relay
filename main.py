@@ -921,7 +921,7 @@ def end_meeting(meeting: dict, consensus: bool = False) -> None:
             i["replied_at"] = now_iso()
 
 
-APP_VERSION = "2026.12.16-mention-call"
+APP_VERSION = "2026.12.16-mention-call+even-widget-split"
 
 
 @app.get("/healthz")
@@ -1013,6 +1013,160 @@ def _ew_fit(text: str, max_cols: float, max_lines: int) -> str:
     return trimmed.rstrip(" ,·…") + "…"
 
 
+# 안전 여유를 둔 컬럼 폭: Card 16→15, Expanded 26.4→25 (한 줄이 꽉 차면 더 접힐 수 있음).
+_EW_CARD_SAFE_COLS = _EW_CARD_TEXT_WIDTH / _EW_FONT_PX - 1.0    # 15.0
+_EW_EXP_SAFE_COLS = _EW_EXP_TEXT_WIDTH / _EW_FONT_PX - 1.4      # 25.0
+_EW_CARD_HEADLINE_LINES = 3
+_EW_EXP_HEADLINE_LINES = 2
+_EW_CARD_SUMMARY_LINES = 3
+_EW_EXP_SUMMARY_LINES = 3
+_EW_EXP_COMMENT_LINES = 2
+_EW_CONT_PREFIX = "(계속) "
+
+
+def _ew_headline_fits(text: str) -> bool:
+    """Card(320×84, 3줄)와 Expanded(528×56, 2줄) 양쪽에 잘리지 않고 들어가는지."""
+    return (len(_ew_wrap(text, _EW_CARD_SAFE_COLS)) <= _EW_CARD_HEADLINE_LINES
+            and len(_ew_wrap(text, _EW_EXP_SAFE_COLS)) <= _EW_EXP_HEADLINE_LINES)
+
+
+def _ew_summary_fits(text: str) -> bool:
+    """Card summary(320×84, 3줄)와 Expanded summary(528×84, 3줄) 양쪽에 들어가는지."""
+    return (len(_ew_wrap(text, _EW_CARD_SAFE_COLS)) <= _EW_CARD_SUMMARY_LINES
+            and len(_ew_wrap(text, _EW_EXP_SAFE_COLS)) <= _EW_EXP_SUMMARY_LINES)
+
+
+def _ew_comment_fits(text: str) -> bool:
+    """Expanded comment(528×56, 2줄)에 들어가는지."""
+    return len(_ew_wrap(text, _EW_EXP_SAFE_COLS)) <= _EW_EXP_COMMENT_LINES
+
+
+def _ew_split_long_word(word: str, fits) -> list[str]:
+    """한 단어가 컨테이너를 통째로 넘을 때 글자 단위로 쪼갠다(버리는 글자 없음)."""
+    pieces, cur = [], ""
+    for ch in word:
+        if cur and not fits(cur + ch):
+            pieces.append(cur)
+            cur = ""
+        cur += ch
+    if cur:
+        pieces.append(cur)
+    return pieces or [word]
+
+
+def _ew_paginate(text: str, fits) -> list[str]:
+    """텍스트를 컨테이너에 들어가는 슬라이드 조각으로 순서대로 나눈다.
+
+    - 조각을 순서대로 이어 붙이면 원문과 같다(글자·단어를 버리지 않음).
+    - 가능하면 단어 경계에서 끊고, 한 단어가 통째로 넘을 때만 글자 단위로 쪼갠다.
+    - 마지막 조각이 너무 짧으면 앞 조각에서 단어를 옮겨 균형을 맞춘다.
+    """
+    text = " ".join(str(text or "").split())
+    if not text:
+        return []
+    words = text.split(" ")
+    pages: list = []
+    cur: list = []
+    split_word = False
+    i = 0
+    while i < len(words):
+        word = words[i]
+        candidate = " ".join(cur + [word]) if cur else word
+        if fits(candidate):
+            cur.append(word)
+            i += 1
+            continue
+        if cur:
+            pages.append(cur)
+            cur = []
+            continue
+        pieces = _ew_split_long_word(word, fits)
+        split_word = True
+        pages.extend([piece] for piece in pieces[:-1])
+        cur = [pieces[-1]]
+        i += 1
+    if cur:
+        pages.append(cur)
+
+    if len(pages) >= 2 and not split_word:
+        min_fill = _EW_CARD_SAFE_COLS * _EW_CARD_SUMMARY_LINES * 0.45
+        while len(pages[-2]) > 1 and _ew_width(" ".join(pages[-1])) < min_fill:
+            moved = pages[-2][-1]
+            candidate = moved + " " + " ".join(pages[-1])
+            if not fits(candidate):
+                break
+            pages[-2].pop()
+            pages[-1].insert(0, moved)
+    return [" ".join(page) for page in pages]
+
+
+def _ew_build_slides(feed: Optional[dict]) -> list:
+    """피드의 모든 기사를 잘림 없는 슬라이드 목록으로 펼친다.
+
+    한 기사가 여러 슬라이드로 나뉘면
+      - headline: 제목(이어지는 슬라이드는 들어가면 "(계속) " 접두), 제목 자체가 길면 제목도 분할
+      - summary : 요약을 Card 3줄(15컬럼)에 들어가게 나눈 조각 — Card·Expanded 모두 표시
+      - comment : 논평 첫 조각을 마지막 요약 슬라이드의 Expanded comment(2줄·25컬럼)에 싣고,
+                  남은 논평은 뒤 슬라이드의 summary 칸(Card·Expanded 공통)에 이어 싣는다.
+    Expanded에서 summary를 먼저 읽고 comment를 나중에 읽으므로, 슬라이드를 순서대로
+    넘기면 요약 → 논평이 글자 하나 버려지지 않고 이어서 읽힌다.
+    """
+    items = (feed or {}).get("items") or []
+    slides: list = []
+    total = len(items)
+    for idx, item in enumerate(items):
+        title = " ".join(str(item.get("title") or "").split())
+        if not title:
+            continue
+        summary = " ".join(str(item.get("summary") or "").split())
+        comment = " ".join(str(item.get("comment") or "").split())
+        title_pages = _ew_paginate(title, _ew_headline_fits)
+        summary_pages = _ew_paginate(summary, _ew_summary_fits)
+        if summary_pages:
+            comment_pages = _ew_paginate(comment, _ew_comment_fits) if comment else []
+            first_comment = comment_pages[0] if comment_pages else ""
+            rest = " ".join(comment_pages[1:]) if len(comment_pages) > 1 else ""
+            tail_pages = _ew_paginate(rest, _ew_summary_fits)
+        else:
+            # 요약이 없으면 논평 전체를 Card에서도 보이는 summary 칸에 싣는다.
+            first_comment = ""
+            tail_pages = _ew_paginate(comment, _ew_summary_fits)
+        body_slides = len(summary_pages) + len(tail_pages)
+        count = max(body_slides, len(title_pages), 1)
+        last_summary_slide = len(summary_pages) - 1
+        for k in range(count):
+            if len(title_pages) == 1:
+                base = title_pages[0]
+                if k == 0:
+                    headline = base
+                else:
+                    cont = _EW_CONT_PREFIX + base
+                    headline = cont if _ew_headline_fits(cont) else base
+            elif k < len(title_pages):
+                headline = title_pages[k]
+            else:
+                base = title_pages[-1]
+                cont = _EW_CONT_PREFIX + base
+                headline = cont if _ew_headline_fits(cont) else base
+            if k < len(summary_pages):
+                summary_text = summary_pages[k]
+            elif k - len(summary_pages) < len(tail_pages):
+                summary_text = tail_pages[k - len(summary_pages)]
+            else:
+                summary_text = ""
+            comment_text = first_comment if k == last_summary_slide else ""
+            slides.append({
+                "article": idx,
+                "slide": k,
+                "slide_count": count,
+                "index": f"{idx + 1}/{total}·{k + 1}/{count}",
+                "headline": headline,
+                "summary": summary_text,
+                "comment": comment_text,
+            })
+    return slides
+
+
 def _ew_kst_now() -> datetime:
     try:
         return datetime.now(ZoneInfo("Asia/Seoul"))
@@ -1091,11 +1245,15 @@ def _ew_date_label(feed: Optional[dict], now_kst: datetime) -> str:
 
 def _ew_build_response(feed: Optional[dict], now_kst: datetime, now_ts: float,
                        offset: int = 0) -> dict:
-    """1분마다 다음 기사로 회전하는 Widget 응답(manifest responseMap과 동일 스키마)."""
+    """1분마다 다음 슬라이드로 회전하는 Widget 응답(manifest responseMap과 동일 스키마).
+
+    기사를 Card 3줄·Expanded 2~3줄에 들어가는 조각(슬라이드)으로 나누어, 1분마다
+    기사 1의 1/2 → 1의 2/2 → 기사 2의 1/2 … 순서로 끝까지 순환한다.
+    """
     date_label = _ew_date_label(feed, now_kst)
     time_label = now_kst.strftime("%H:%M")
-    items = (feed or {}).get("items") or []
-    if not items:
+    slides = _ew_build_slides(feed)
+    if not slides:
         return {
             "date": date_label,
             "time": time_label,
@@ -1104,23 +1262,15 @@ def _ew_build_response(feed: Optional[dict], now_kst: datetime, now_ts: float,
             "summary": "잠시 후 자동으로 다시 표시됩니다",
             "comment": "피드 연결을 다시 시도하고 있습니다",
         }
-    idx = (int(now_ts // 60) + int(offset)) % len(items)
-    item = items[idx]
-    card_cols = _EW_CARD_TEXT_WIDTH / _EW_FONT_PX      # 16
-    exp_cols = _EW_EXP_TEXT_WIDTH / _EW_FONT_PX        # 26.4
-    # 한 줄에 꽉 차면 폰트 메트릭 오차로 더 접힐 수 있어 1칸씩 여유를 둔다.
-    headline = _ew_fit(item["title"], card_cols - 1, 3)
-    headline = _ew_fit(headline, exp_cols - 1.4, 2)
-    summary = _ew_fit(item["summary"], card_cols - 1, 3)
-    summary = _ew_fit(summary, exp_cols - 1.4, 3)
-    comment = _ew_fit(item["comment"], exp_cols - 1.4, 2)
+    position = (int(now_ts // 60) + int(offset)) % len(slides)
+    slide = slides[position]
     return {
         "date": date_label,
         "time": time_label,
-        "index": f"{idx + 1}/{len(items)}",
-        "headline": headline,
-        "summary": summary,
-        "comment": comment,
+        "index": slide["index"],
+        "headline": slide["headline"],
+        "summary": slide["summary"],
+        "comment": slide["comment"],
     }
 
 
