@@ -1291,10 +1291,10 @@ def even_widget(offset: int = 0):
 #   - 텍스트 직접 질의({"text": "..."})는 STT 없이 바로 조건 매칭한다(프리뷰·테스트용).
 #   - GROQ_API_KEY 미설정 + 오디오 요청이면 503 stt_not_configured.
 # GET /even-outing-widget : Even G2 Widget(1분 자동 회전)용 공개 JSON — 1/5 → ... → 5/5 순환.
-# 소스: GitHub Pages Even-Outing/places.json — 5분 인메모리 캐시, 404/실패 시 내장 2026-12-26 5곳 폴백.
+# 소스: GitHub Pages Even-outing/places.json — 5분 인메모리 캐시, 404/실패 시 내장 2026-12-26 5곳 폴백.
 # 표준 라이브러리만 사용한다(urllib.request, base64, uuid, zoneinfo, time, json).
 
-EVEN_OUTING_PLACES_URL = "https://ipudding1986-eng.github.io/Even-Outing/places.json"
+EVEN_OUTING_PLACES_URL = "https://ipudding1986-eng.github.io/Even-outing/places.json"
 EVEN_OUTING_CACHE_TTL = 300  # 5분
 EVEN_OUTING_FETCH_TIMEOUT = 10  # 초
 EVEN_OUTING_MAX_BYTES = 1024 * 1024

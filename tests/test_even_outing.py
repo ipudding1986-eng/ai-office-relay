@@ -75,6 +75,13 @@ class _FakeResp:
         return False
 
 
+# ---------------------------------------------------------------- 데이터 소스 URL
+
+def test_places_url_uses_lowercase_pages_path():
+    """GitHub Pages 경로는 대소문자를 구분한다 — Even-outing(소문자 o)이어야 404가 안 난다."""
+    assert main.EVEN_OUTING_PLACES_URL == "https://ipudding1986-eng.github.io/Even-outing/places.json"
+
+
 # ---------------------------------------------------------------- 음성 질의 · 조건 매칭
 
 
