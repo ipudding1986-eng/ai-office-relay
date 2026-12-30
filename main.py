@@ -21,6 +21,7 @@
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
@@ -2857,6 +2858,144 @@ async def music_translate_lyrics(request: Request):
         _mx_cache_put(key, {"translations": translations, "provider": provider})
     return JSONResponse(content={"ok": True, "translations": translations,
                                  "provider": provider, "cached": False}, headers=headers)
+
+
+# ---------------------------------------------------------------- Spotify OAuth 콜백
+# Even Music Lyrics 앱이 Spotify 인증(PKCE) 후 브라우저로 돌아오는 공개 HTML 페이지.
+# 쿼리 ?code=... 를 큰 글씨로 보여 주고 복사 버튼으로 앱의 '간편 입력란'에 붙여넣게 한다.
+# 받은 code/error 값은 반드시 HTML 이스케이프해서 출력한다(XSS 방지).
+
+_SPOTIFY_CALLBACK_CSS = """
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{min-height:100vh;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(160deg,#0f1f17 0%,#13261c 45%,#0b1410 100%);
+  font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Noto Sans KR',
+  'Malgun Gothic',Roboto,Helvetica,Arial,sans-serif;color:#122018;padding:20px}
+.card{width:100%;max-width:430px;background:#ffffff;border-radius:22px;
+  padding:28px 22px 26px;box-shadow:0 18px 48px rgba(0,0,0,.38);text-align:center}
+.badge{width:62px;height:62px;border-radius:50%;margin:0 auto 16px;display:flex;
+  align-items:center;justify-content:center;font-size:32px;font-weight:700;color:#fff;
+  background:#1DB954}
+.badge.err{background:#e5484d}
+.badge.wait{background:#7a8b82}
+h1{margin:0 0 8px;font-size:24px;line-height:1.3;letter-spacing:-.02em}
+.sub{margin:0 0 18px;font-size:15px;line-height:1.55;color:#4c5c53}
+.code-label{display:block;text-align:left;font-size:13px;font-weight:600;
+  color:#4c5c53;margin:0 0 6px 2px}
+textarea#code{display:block;width:100%;min-height:92px;resize:none;border:2px solid #d7e5dc;
+  border-radius:14px;background:#f4f9f6;color:#0e1a13;font-size:20px;line-height:1.4;
+  font-weight:600;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  padding:14px 12px;text-align:center;word-break:break-all;outline:none}
+textarea#code:focus{border-color:#1DB954}
+.copy-btn{display:block;width:100%;margin-top:14px;padding:18px 16px;border:0;
+  border-radius:16px;background:#1DB954;color:#06210f;font-size:19px;font-weight:800;
+  letter-spacing:-.01em;cursor:pointer;font-family:inherit;transition:transform .08s,background .2s}
+.copy-btn:active{transform:scale(.985);background:#19a64b}
+.copy-btn.copied{background:#0e1a13;color:#fff}
+.guide{margin:18px 0 0;padding:14px 14px;border-radius:14px;background:#f1f6f3;
+  font-size:15px;line-height:1.65;color:#2a3a31;text-align:left}
+.guide strong{color:#0e1a13;font-weight:800;background:#d6f5e0;padding:1px 5px;border-radius:5px}
+.errbox{display:block;width:100%;border:2px solid #f3c7c9;border-radius:14px;background:#fdf2f2;
+  color:#8c1d22;font-size:14px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  padding:12px;text-align:left;word-break:break-all;margin-bottom:14px}
+.note{margin:18px 0 0;font-size:13px;color:#7a8b82;line-height:1.5}
+"""
+
+_SPOTIFY_COPY_SCRIPT = """
+(function(){
+  var btn = document.getElementById('copyBtn');
+  var ta = document.getElementById('code');
+  if(!btn || !ta) return;
+  var label = '인증 코드 복사';
+  var timer = null;
+  function show(text, cls){
+    btn.textContent = text;
+    btn.className = 'copy-btn' + (cls ? ' ' + cls : '');
+    if(timer) clearTimeout(timer);
+    timer = setTimeout(function(){ btn.textContent = label; btn.className = 'copy-btn'; }, 2200);
+  }
+  function fallbackCopy(){
+    var ok = false;
+    try{
+      ta.focus(); ta.select(); ta.setSelectionRange(0, ta.value.length);
+      ok = document.execCommand('copy');
+      if(window.getSelection) window.getSelection().removeAllRanges();
+      ta.blur();
+    }catch(e){ ok = false; }
+    if(ok){ show('복사됨 ✓', 'copied'); }
+    else { show('코드를 길게 눌러 직접 복사해 주세요'); }
+  }
+  btn.addEventListener('click', function(){
+    var text = ta.value;
+    if(!text) return;
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(function(){ show('복사됨 ✓', 'copied'); }, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  });
+})();
+"""
+
+
+@app.get("/spotify/callback")
+def spotify_callback(request: Request):
+    """Spotify OAuth PKCE 리다이렉트를 받는 공개 HTML 페이지 (code/error/대기)."""
+    code = request.query_params.get("code") or ""
+    error = request.query_params.get("error") or ""
+    esc = lambda value: html.escape(str(value), quote=True)
+
+    if code:
+        title = "Spotify 인증 완료!"
+        body_html = (
+            "<div class=\"badge\">✓</div>\n"
+            "<h1>Spotify 인증 완료!</h1>\n"
+            "<p class=\"sub\">아래 인증 코드를 복사해 앱에 붙여넣어 주세요.</p>\n"
+            "<label class=\"code-label\" for=\"code\">인증 코드</label>\n"
+            f"<textarea id=\"code\" readonly spellcheck=\"false\" autocomplete=\"off\" "
+            f"onclick=\"this.select()\">{esc(code)}</textarea>\n"
+            "<button type=\"button\" id=\"copyBtn\" class=\"copy-btn\">인증 코드 복사</button>\n"
+            "<p class=\"guide\">Even Music Lyrics 앱으로 돌아가 <strong>간편 입력란</strong>에 "
+            "붙여넣고 <strong>직접 적용</strong>을 눌러 주세요.</p>\n"
+            "<p class=\"note\">이 창은 닫으셔도 됩니다.</p>"
+        )
+        script = f"<script>{_SPOTIFY_COPY_SCRIPT}</script>"
+    elif error:
+        title = "Spotify 인증 실패"
+        body_html = (
+            "<div class=\"badge err\">!</div>\n"
+            "<h1>Spotify 인증에 실패했어요</h1>\n"
+            "<p class=\"sub\">Spotify가 인증을 거부했거나 취소되었습니다. 아래 사유를 확인해 주세요.</p>\n"
+            f"<div class=\"errbox\" role=\"alert\">{esc(error)}</div>\n"
+            "<p class=\"guide\">Even Music Lyrics 앱으로 돌아가 Spotify 인증을 "
+            "<strong>다시 시도</strong>해 주세요. 계속 실패하면 잠시 후 다시 시도해 주세요.</p>"
+        )
+        script = ""
+    else:
+        title = "Spotify 인증 대기 중"
+        body_html = (
+            "<div class=\"badge wait\">…</div>\n"
+            "<h1>Spotify 인증 대기 중</h1>\n"
+            "<p class=\"sub\">아직 인증 코드가 도착하지 않았습니다.</p>\n"
+            "<p class=\"guide\">이 페이지는 Spotify 인증을 마친 뒤 자동으로 돌아오는 화면입니다. "
+            "Even Music Lyrics 앱에서 <strong>Spotify로 로그인</strong>을 다시 시작해 주세요.</p>"
+        )
+        script = ""
+
+    page = ("<!DOCTYPE html>\n<html lang=\"ko\">\n<head>\n"
+            "<meta charset=\"utf-8\">\n"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n"
+            "<meta name=\"robots\" content=\"noindex, nofollow\">\n"
+            f"<title>{esc(title)}</title>\n"
+            f"<style>{_SPOTIFY_CALLBACK_CSS}</style>\n"
+            f"</head>\n<body>\n<main class=\"card\">\n{body_html}\n</main>\n"
+            f"{script}\n</body>\n</html>\n")
+    return Response(
+        content=page,
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 # ---------------------------------------------------------------- 공개 카운터
