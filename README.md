@@ -26,6 +26,8 @@
 | GET | `/even-outing-widget` | — | Even G2 '오늘 갈 만한 곳' Widget — 1분마다 다음 장소(`1/5 → … → 5/5`)로 회전. 소스 `Even-outing/places.json` 5분 캐시, 404/실패 시 내장 2026-12-26 5곳 폴백 |
 | GET | `/rokid/board` | — | Rokid AI 글래스 홈 화면 보드(공개, `Cache-Control: no-store`) — KST `time`·`date`, `news`(Even news.json 상위 3개 헤드라인), `outings`(오늘 갈 만한 곳 상위 2곳 제목·한 줄 요약), `status: "ready"` |
 | POST | `/rokid/ask` | (선택) `X-Rokid-Key` | Rokid 하이브리드 질의 — 오디오(`audio_b64`/multipart)면 Groq Whisper STT 후 `delegated`(피클 업무 위임→AI 비서실 pending)·`news`·`outing`·`instant`(Groq Chat Completions 즉답)으로 라우팅 |
+| GET | `/music/developer-token` | — | Even G2 애플뮤직 가사 앱용 MusicKit Developer Token(ES256 JWT, 12시간 유효, 만료 1시간 전 재발급·인메모리 캐시). `MUSICKIT_TEAM_ID`·`MUSICKIT_KEY_ID`·`MUSICKIT_PRIVATE_KEY` 미설정 시 503 `musickit_not_configured` + `missing` |
+| POST | `/music/translate-lyrics` | — | 가사 줄별 한국어 번역 — `{"lines": [...], "title", "artist"}` (최대 200줄, 빈 줄 유지) → `{"ok", "translations", "provider"}`. Groq Chat Completions(`GROQ_API_KEY`) → Google 공개 번역 폴백, (title, artist, hash(lines)) LRU 100곡 캐시 |
 | POST | `/api/chat/upload` | 세션/API 키 | 파일 업로드 (multipart). 사진 10MB·영상 50MB·파일 20MB, Neon attachments 테이블 영구 저장 |
 | GET | `/api/chat/attachment/{id}?t=토큰` | 세션/API 키/서명 토큰 | 첨부 서빙 (사진·영상 inline, 파일 다운로드) |
 | DELETE | `/api/chat/attachment/{id}` | 세션/API 키 | 첨부 삭제 |
@@ -48,6 +50,9 @@
 - `GROQ_API_KEY` — Groq Whisper STT·Chat Completions 키 (`/even-outing/voice-query` 음성 변환, `/rokid/ask` 음성 인식·즉답용, 선택. 없으면 오디오 요청에 503 `stt_not_configured`, 즉답에 503 `llm_not_configured`, 텍스트 뉴스·아웃팅 질의는 정상 동작)
 - `ROKID_APP_KEY` — Rokid 안경 인증 키(선택). 설정된 경우에만 `/rokid/ask`가 `X-Rokid-Key` 또는 `Authorization: Bearer` 헤더를 검사한다. 미설정 시 통과(테스트·초기 연동 편의)
 - `ROKID_GROQ_MODEL` — `/rokid/ask` 즉답에 먼저 시도할 Groq 모델 지정(선택). 미설정 시 `openai/gpt-oss-20b` → `qwen/qwen3.8-27b` → `llama-3.3-70b-versatile` → `llama-3.1-8b-instant` 순 폴백
+- `MUSICKIT_TEAM_ID` · `MUSICKIT_KEY_ID` · `MUSICKIT_PRIVATE_KEY` — Apple Developer MusicKit 키(팀 ID·Key ID·`.p8` PEM). `/music/developer-token`용. PEM은 실제 줄바꿈, 리터럴 `\n` 이스케이프, 한 줄 PEM 모두 허용. 하나라도 없으면 503 `musickit_not_configured`(+ `missing` 배열)
+- `MUSIC_TRANSLATE_MODEL` — `/music/translate-lyrics` LLM 번역에 먼저 시도할 모델 지정(선택). 미설정 시 Groq `openai/gpt-oss-20b` → `qwen/qwen3.8-27b` → `openai/gpt-oss-120b` → `llama-3.3-70b-versatile` → `llama-3.1-8b-instant` 순 폴백
+- `OPENAI_API_KEY` — (선택) Groq 키가 없을 때 `/music/translate-lyrics` LLM 번역 백엔드로 사용
 
 ## Even G2 '오늘 갈 만한 곳' 음성 질의
 
@@ -78,6 +83,23 @@ Rokid AI Glasses(YodaOS-Sprite, 480×640 단색) 단독 앱이 직접 호출한�
     4. `instant` — 그 외 일반 질문 → Groq Chat Completions(`openai/gpt-oss-20b` 우선, `provider: "groq"`). 시스템 프롬프트로 2문장·80자 내외 한국어 즉답
   - 응답: `{"ok", "mode", "transcript", "answer", "latency_ms", "provider", ...}` (`provider`: `groq` | `cache` | `ai-office`). 오류에는 `error` 코드와 `detail`·`answer` 안내 문구
   - `ROKID_APP_KEY` 가 설정된 경우에만 `X-Rokid-Key` / `Authorization: Bearer` 검사
+
+## Even G2 애플뮤직 가사·번역 엔드포인트 (MusicKit)
+
+Even Realities G2용 `even-g2-lyrics-player`(Apple Music 내장 플레이어 + 싱크 가사 + 한국어 번역) 앱이 호출한다. 공개 CORS(`*`), `Cache-Control: no-store`.
+
+- `GET /music/developer-token` → `{"ok": true, "token": "<ES256 JWT>", "expires_at": <unix>}`
+  - 헤더 `{alg: "ES256", kid: MUSICKIT_KEY_ID}`, 페이로드 `{iss: MUSICKIT_TEAM_ID, iat, exp: iat + 43200}`
+  - 서명: `cryptography`로 ECDSA P-256/SHA-256 → JWS 형식 R||S 64바이트(32+32, base64url)
+  - 토큰은 인메모리 캐시, 만료 1시간 전부터 재발급. 키/팀 ID가 바뀌면 즉시 새로 서명
+  - 환경변수 하나라도 없으면 **503** `{"ok": false, "error": "musickit_not_configured", "missing": ["MUSICKIT_PRIVATE_KEY", ...]}`
+  - PEM을 읽을 수 없으면 503 `musickit_key_invalid`(`reason`: `invalid_pem` | `not_p256`)
+- `POST /music/translate-lyrics` — JSON `{"lines": ["line1", ...], "title": "...", "artist": "..."}`
+  - 최대 200줄 · 전체 20,000자 · 줄당 빈 문자열/`null`은 빈 줄로 유지(번역 결과에서도 `""`)
+  - 응답: `{"ok": true, "translations": ["번역1", ...], "provider": "groq" | "google" | "groq+google" | "empty", "cached": true|false}` (입력과 같은 길이)
+  - 번역기 우선순위: ① LLM — `GROQ_API_KEY`(또는 `GROQ_WHISPER_API_KEY`)가 있으면 Groq Chat Completions로 20줄씩 나눠 줄별 자연스러운 한국어 번역(JSON 문자열 배열 강제, 줄 수가 다르면 다음 모델 → 그래도 실패하면 Google). ② Google 공개 번역 `translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t` 줄별 폴백(동시 6요청)
+  - 인메모리 LRU 캐시: 키 `(title, artist, sha256(\n으로 이은 lines))`, 최대 100곡. 캐시 적중 시 `cached: true`로 업체를 다시 호출하지 않는다
+  - 오류: 400 `invalid_json` / `invalid_request` / `invalid_lines` / `too_many_lines` / `lyrics_too_long`, 429 `rate_limited`(분당 상한), 502 `translate_failed`(LLM·Google 모두 실패)
 
 ## 테스트
 

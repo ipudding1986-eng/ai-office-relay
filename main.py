@@ -27,9 +27,11 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional, Union
@@ -628,6 +630,8 @@ class _EvenOutingPreflightMiddleware:
         "/even-outing-widget": "GET, OPTIONS",
         "/rokid/ask": "POST, OPTIONS",
         "/rokid/board": "GET, OPTIONS",
+        "/music/developer-token": "GET, OPTIONS",
+        "/music/translate-lyrics": "POST, OPTIONS",
     }
 
     def __init__(self, app):
@@ -2425,6 +2429,434 @@ async def rokid_ask(request: Request):
         content=_rk_payload(True, "instant", transcript, answer, t0, "groq", model=model),
         headers=headers,
     )
+
+
+# ---------------------------------------------------------------- Even G2 애플뮤직 가사·번역 (MusicKit)
+# GET  /music/developer-token : Apple MusicKit JS용 ES256 Developer Token 발급.
+#   환경변수 MUSICKIT_TEAM_ID · MUSICKIT_KEY_ID · MUSICKIT_PRIVATE_KEY(.p8 PEM, \n 이스케이프 복원).
+#   하나라도 없으면 503 {"ok": false, "error": "musickit_not_configured", "missing": [...]}.
+#   토큰 유효기간 12시간, 만료 1시간 전부터 재발급(인메모리 캐시).
+# POST /music/translate-lyrics : 가사 줄별 한국어 번역.
+#   요청 {"lines": [...], "title": "...", "artist": "..."} (최대 200줄, 빈 줄 유지).
+#   응답 {"ok": true, "translations": [...], "provider": "..."}.
+#   우선순위: Groq Chat Completions(GROQ_API_KEY) → Google 공개 번역 폴백.
+#   (title, artist, sha256(lines)) 기준 인메모리 LRU 100곡 캐시.
+
+MUSICKIT_TOKEN_ENV_KEYS = ("MUSICKIT_TEAM_ID", "MUSICKIT_KEY_ID", "MUSICKIT_PRIVATE_KEY")
+MUSICKIT_TOKEN_TTL = 12 * 60 * 60          # 12시간
+MUSICKIT_TOKEN_REFRESH_MARGIN = 60 * 60    # 만료 1시간 전부터 재발급
+
+MUSIC_MAX_LINES = 200
+MUSIC_MAX_TOTAL_CHARS = 20000
+MUSIC_MAX_META_CHARS = 120
+MUSIC_CACHE_MAX_SONGS = 100
+MUSIC_LLM_BATCH_LINES = 20
+MUSIC_LLM_TIMEOUT = 15                     # 모델 1회 호출 타임아웃(초)
+MUSIC_LLM_TOTAL_BUDGET = 25                # 요청 1건의 LLM 전체 시간 예산(초)
+MUSIC_GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+MUSIC_GOOGLE_TIMEOUT = 8
+MUSIC_GOOGLE_CONCURRENCY = 6
+MUSIC_MAX_RESPONSE_BYTES = 1024 * 1024
+MUSIC_GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+MUSIC_OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+# Groq 키에서 /v1/models 로 확인된 모델 우선(openai/gpt-oss-20b · qwen/qwen3.8-27b · openai/gpt-oss-120b).
+# MUSIC_TRANSLATE_MODEL 환경변수로 맨 앞 모델을 바꿀 수 있다.
+MUSIC_GROQ_MODELS = (
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+)
+MUSIC_OPENAI_MODELS = (
+    "gpt-4o-mini",
+    "gpt-4.1-mini",
+    "gpt-4o",
+)
+MUSIC_TRANSLATE_SYSTEM_PROMPT = (
+    "You are a professional lyric translator for English songs. "
+    "Translate every lyric line into natural, idiomatic Korean that can be shown on smart-glasses subtitles. "
+    "Keep the meaning, emotion and tone of each line; keep the same order and the exact same number of lines. "
+    "Do not merge or split lines, do not add notes, numbering, quotes or explanations. "
+    "Reply with ONLY a JSON array of strings (no markdown code fence), one Korean translation per input line. "
+    "If an input element is an empty string, output an empty string for it."
+)
+
+_musickit_token_cache: dict = {"token": None, "expires_at": 0, "fingerprint": ""}
+_musickit_token_lock = threading.Lock()
+_music_lyrics_cache: "OrderedDict[tuple, dict]" = OrderedDict()
+_music_lyrics_lock = threading.Lock()
+
+
+class _MusicKitNotConfigured(Exception):
+    def __init__(self, missing: list[str]):
+        super().__init__("musickit_not_configured")
+        self.missing = missing
+
+
+class _MusicKitKeyError(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _MxTranslateError(Exception):
+    def __init__(self, code: str, message: str, status_code: int):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+
+
+class _MxLlmUnavailable(Exception):
+    """이번 요청에서 LLM 번역을 쓸 수 없음 → Google 폴백."""
+
+
+def _mx_now() -> float:
+    return time.time()
+
+
+def _mx_restore_pem(raw: str) -> str:
+    """환경변수에 담긴 PEM 문자열을 복원한다. 리터럴 \\n 이스케이프·앞뒤 따옴표·한 줄 PEM 모두 허용."""
+    pem = str(raw or "").strip()
+    if len(pem) >= 2 and pem[0] == pem[-1] and pem[0] in ("'", '"'):
+        pem = pem[1:-1].strip()
+    pem = (pem.replace("\\r\\n", "\n").replace("\\n", "\n")
+              .replace("\r\n", "\n").replace("\r", "\n"))
+    if "-----BEGIN" in pem and "\n" not in pem:
+        m = re.search(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", pem)
+        if m:
+            body = re.sub(r"\s+", "", m.group(2))
+            wrapped = "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
+            pem = f"-----BEGIN {m.group(1)}-----\n{wrapped}\n-----END {m.group(1)}-----"
+    pem = pem.strip()
+    if pem and not pem.endswith("\n"):
+        pem += "\n"
+    return pem
+
+
+def _mx_b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _mx_sign_developer_token(team_id: str, key_id: str, pem_text: str, now_ts: float) -> tuple[str, int]:
+    """ES256(ECDSA P-256/SHA-256) JWT 생성. Apple MusicKit 요구 형식(header alg·kid, payload iss·iat·exp)."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    except Exception:  # noqa: BLE001 — 라이브러리 미설치
+        raise RuntimeError("cryptography_unavailable") from None
+    try:
+        private_key = serialization.load_pem_private_key(pem_text.encode("utf-8"), password=None)
+    except Exception:  # noqa: BLE001 — 깨진 PEM·암호화된 키
+        raise _MusicKitKeyError("invalid_pem") from None
+    if not isinstance(private_key, ec.EllipticCurvePrivateKey) or not isinstance(private_key.curve, ec.SECP256R1):
+        raise _MusicKitKeyError("not_p256")
+    now_i = int(now_ts)
+    expires_at = now_i + MUSICKIT_TOKEN_TTL
+    header = {"alg": "ES256", "kid": key_id}
+    payload = {"iss": team_id, "iat": now_i, "exp": expires_at}
+    signing_input = (
+        _mx_b64url(json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        + "."
+        + _mx_b64url(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    )
+    der_sig = private_key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")  # JWS ES256 = R||S 64바이트
+    return f"{signing_input}.{_mx_b64url(raw_sig)}", expires_at
+
+
+def _mx_get_developer_token(now_ts: Optional[float] = None) -> tuple[str, int]:
+    """(token, expires_at) 반환. 캐시가 유효하면 재사용하고 만료 1시간 전부터 재발급한다."""
+    now = float(_mx_now() if now_ts is None else now_ts)
+    team_id = env("MUSICKIT_TEAM_ID")
+    key_id = env("MUSICKIT_KEY_ID")
+    raw_key = env("MUSICKIT_PRIVATE_KEY")
+    values = {"MUSICKIT_TEAM_ID": team_id, "MUSICKIT_KEY_ID": key_id, "MUSICKIT_PRIVATE_KEY": raw_key}
+    missing = [name for name in MUSICKIT_TOKEN_ENV_KEYS if not values[name]]
+    if missing:
+        raise _MusicKitNotConfigured(missing)
+    pem = _mx_restore_pem(raw_key)
+    fingerprint = hashlib.sha256(f"{team_id}\n{key_id}\n{pem}".encode("utf-8")).hexdigest()
+    with _musickit_token_lock:
+        cached = _musickit_token_cache
+        expires_at = float(cached.get("expires_at") or 0)
+        if (cached.get("token") and cached.get("fingerprint") == fingerprint
+                and now < expires_at - MUSICKIT_TOKEN_REFRESH_MARGIN):
+            return str(cached["token"]), int(expires_at)
+        token, new_expires_at = _mx_sign_developer_token(team_id, key_id, pem, now)
+        _musickit_token_cache.update({"token": token, "expires_at": new_expires_at, "fingerprint": fingerprint})
+        return token, new_expires_at
+
+
+@app.get("/music/developer-token")
+def music_developer_token(request: Request):
+    """Apple MusicKit JS용 Developer Token(ES256 JWT) 공개 발급."""
+    headers = _eo_cors_headers(request)
+    try:
+        token, expires_at = _mx_get_developer_token()
+    except _MusicKitNotConfigured as exc:
+        return _eo_json_error(503, "musickit_not_configured", "MusicKit 토큰 설정이 필요합니다",
+                              headers, missing=exc.missing)
+    except _MusicKitKeyError as exc:
+        return _eo_json_error(503, "musickit_key_invalid", "MusicKit 개인 키를 읽지 못했습니다",
+                              headers, reason=exc.reason)
+    except RuntimeError:
+        return _eo_json_error(503, "musickit_crypto_unavailable", "MusicKit 서명 라이브러리를 사용할 수 없습니다", headers)
+    return JSONResponse(content={"ok": True, "token": token, "expires_at": expires_at}, headers=headers)
+
+
+# ---------------------------------------------------------------- 가사 번역
+
+def _mx_cache_key(lines: list[str], title: str, artist: str) -> tuple:
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return (title.strip().lower(), artist.strip().lower(), digest)
+
+
+def _mx_cache_get(key: tuple) -> Optional[dict]:
+    with _music_lyrics_lock:
+        hit = _music_lyrics_cache.get(key)
+        if hit is None:
+            return None
+        _music_lyrics_cache.move_to_end(key)
+        return {"translations": list(hit["translations"]), "provider": hit["provider"]}
+
+
+def _mx_cache_put(key: tuple, value: dict) -> None:
+    with _music_lyrics_lock:
+        _music_lyrics_cache[key] = {"translations": list(value["translations"]), "provider": value["provider"]}
+        _music_lyrics_cache.move_to_end(key)
+        while len(_music_lyrics_cache) > MUSIC_CACHE_MAX_SONGS:
+            _music_lyrics_cache.popitem(last=False)
+
+
+def _mx_llm_backends() -> list[dict]:
+    """설정된 LLM 백엔드 목록(우선순위 순). Render에는 GROQ_API_KEY가 설정되어 있다."""
+    backends: list[dict] = []
+    preferred = env("MUSIC_TRANSLATE_MODEL")
+    groq_key = env("GROQ_API_KEY") or env("GROQ_WHISPER_API_KEY")
+    if groq_key:
+        models = ([preferred] if preferred else []) + list(MUSIC_GROQ_MODELS)
+        backends.append({"provider": "groq", "url": MUSIC_GROQ_CHAT_URL, "key": groq_key,
+                         "models": list(dict.fromkeys(models))})
+    openai_key = env("OPENAI_API_KEY")
+    if openai_key:
+        models = ([preferred] if preferred else []) + list(MUSIC_OPENAI_MODELS)
+        backends.append({"provider": "openai", "url": MUSIC_OPENAI_CHAT_URL, "key": openai_key,
+                         "models": list(dict.fromkeys(models))})
+    return backends
+
+
+def _mx_parse_translation_array(content: str) -> list[str]:
+    text = str(content or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        doc = json.loads(text)
+    except Exception:  # noqa: BLE001 — 앞뒤에 설명이 붙은 응답
+        start, end = text.find("["), text.rfind("]")
+        if start < 0 or end <= start:
+            raise ValueError("no_json_array") from None
+        doc = json.loads(text[start:end + 1])
+    if isinstance(doc, dict):
+        for field in ("translations", "lines", "result", "items"):
+            if isinstance(doc.get(field), list):
+                doc = doc[field]
+                break
+    if not isinstance(doc, list):
+        raise ValueError("not_a_list")
+    out: list[str] = []
+    for item in doc:
+        if item is None:
+            out.append("")
+        elif isinstance(item, str):
+            out.append(item)
+        else:
+            raise ValueError("non_string_item")
+    return out
+
+
+def _mx_clean_translation(text: str) -> str:
+    return re.sub(r"\s*\n\s*", " ", str(text or "")).strip()
+
+
+def _mx_llm_chat(url: str, key: str, model: str, lines: list[str], title: str, artist: str) -> list[str]:
+    """LLM 1회 호출로 lines(비어 있지 않은 줄)의 한국어 번역 배열을 받는다. 줄 수가 다르면 ValueError."""
+    is_oss = "gpt-oss" in model
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": MUSIC_TRANSLATE_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(
+                {"title": title, "artist": artist, "lines": lines}, ensure_ascii=False)},
+        ],
+        "temperature": 0.3,
+        "max_tokens": max(512, min(6000, len(lines) * 120 + 200)),
+    }
+    if is_oss:
+        payload["reasoning_effort"] = "low"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "ai-office-relay-music-lyrics/1.0",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=MUSIC_LLM_TIMEOUT) as resp:
+        raw = resp.read(MUSIC_MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MUSIC_MAX_RESPONSE_BYTES:
+        raise ValueError("response_too_large")
+    doc = json.loads(raw.decode("utf-8"))
+    content = doc["choices"][0]["message"].get("content") or ""
+    parsed = _mx_parse_translation_array(content)
+    if len(parsed) != len(lines):
+        raise ValueError("line_count_mismatch")
+    return [_mx_clean_translation(x) for x in parsed]
+
+
+def _mx_llm_translate(lines: list[str], title: str, artist: str, backends: list[dict],
+                      deadline: float) -> tuple[list[str], str, str]:
+    """(translations, provider, model). 모든 후보 실패 시 _MxLlmUnavailable."""
+    for backend in backends:
+        for model in backend["models"]:
+            if _mx_now() >= deadline:
+                raise _MxLlmUnavailable("time_budget")
+            try:
+                out = _mx_llm_chat(backend["url"], backend["key"], model, lines, title, artist)
+                return out, backend["provider"], model
+            except urllib.error.HTTPError as exc:
+                try:
+                    exc.read(2048)
+                except Exception:  # noqa: BLE001
+                    pass
+                if exc.code in (401, 403):
+                    break  # 이 백엔드 키 인증 실패 → 다음 백엔드
+                continue      # 모델 없음·과부하·429 → 다음 모델
+            except ValueError:
+                continue      # JSON 파싱 실패·줄 수 불일치 → 다음 모델
+            except Exception:  # noqa: BLE001 — URLError·타임아웃 등 네트워크 장애
+                raise _MxLlmUnavailable("network") from None
+    raise _MxLlmUnavailable("all_models_failed")
+
+
+def _mx_google_translate_line(text: str) -> str:
+    params = urllib.parse.urlencode({"client": "gtx", "sl": "auto", "tl": "ko", "dt": "t", "q": text})
+    request = urllib.request.Request(
+        f"{MUSIC_GOOGLE_TRANSLATE_URL}?{params}",
+        headers={"User-Agent": "ai-office-relay-music-lyrics/1.0", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=MUSIC_GOOGLE_TIMEOUT) as resp:
+        raw = resp.read(MUSIC_MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MUSIC_MAX_RESPONSE_BYTES:
+        raise ValueError("response_too_large")
+    doc = json.loads(raw.decode("utf-8"))
+    segments = doc[0] if isinstance(doc, list) and doc else None
+    if not isinstance(segments, list) or not segments:
+        raise ValueError("unexpected_response")
+    out = "".join(str(seg[0]) for seg in segments
+                  if isinstance(seg, list) and seg and isinstance(seg[0], str))
+    out = _mx_clean_translation(out)
+    if not out:
+        raise ValueError("empty_translation")
+    return out
+
+
+def _mx_google_translate_lines(lines: list[str]) -> list[str]:
+    if not lines:
+        return []
+    try:
+        if len(lines) == 1:
+            return [_mx_google_translate_line(lines[0])]
+        with ThreadPoolExecutor(max_workers=min(MUSIC_GOOGLE_CONCURRENCY, len(lines))) as pool:
+            return list(pool.map(_mx_google_translate_line, lines))
+    except _MxTranslateError:
+        raise
+    except Exception:  # noqa: BLE001 — HTTP·파싱·네트워크 오류 모두 폴백 실패
+        raise _MxTranslateError("translate_failed", "가사 번역에 실패했습니다. 잠시 후 다시 시도해 주세요", 502) from None
+
+
+def _mx_translate_lines(lines: list[str], title: str, artist: str) -> tuple[list[str], str]:
+    """빈 줄은 빈 문자열로 유지하고, 비어 있지 않은 줄만 LLM → Google 순으로 번역한다."""
+    indexes = [i for i, line in enumerate(lines) if line.strip()]
+    result = ["" for _ in lines]
+    if not indexes:
+        return result, "empty"
+    backends = _mx_llm_backends()
+    deadline = _mx_now() + MUSIC_LLM_TOTAL_BUDGET
+    llm_disabled = not backends
+    providers: list[str] = []
+    batches = [indexes[i:i + MUSIC_LLM_BATCH_LINES] for i in range(0, len(indexes), MUSIC_LLM_BATCH_LINES)]
+    for batch in batches:
+        batch_lines = [lines[i] for i in batch]
+        values: Optional[list[str]] = None
+        if not llm_disabled:
+            try:
+                values, provider, _model = _mx_llm_translate(batch_lines, title, artist, backends, deadline)
+                providers.append(provider)
+            except _MxLlmUnavailable:
+                llm_disabled = True  # 이번 요청에서는 다시 시도하지 않고 바로 Google 폴백
+                values = None
+        if values is None:
+            values = _mx_google_translate_lines(batch_lines)
+            providers.append("google")
+        for idx, value in zip(batch, values):
+            result[idx] = value
+    return result, "+".join(dict.fromkeys(providers))
+
+
+@app.post("/music/translate-lyrics")
+async def music_translate_lyrics(request: Request):
+    """Even G2 애플뮤직 가사 앱용 줄별 한국어 번역(공개·CORS 허용·LRU 캐시)."""
+    headers = _eo_cors_headers(request)
+    try:
+        rate_limit(request)  # 공개 엔드포인트의 Groq 비용 보호
+    except HTTPException:
+        return _eo_json_error(429, "rate_limited", "요청이 너무 많습니다. 잠시 후 다시 시도해 주세요", headers)
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        return _eo_json_error(400, "invalid_json", "JSON 요청을 읽지 못했습니다", headers)
+    if not isinstance(body, dict):
+        return _eo_json_error(400, "invalid_request", "JSON 객체가 필요합니다", headers)
+    raw_lines = body.get("lines")
+    if not isinstance(raw_lines, list):
+        return _eo_json_error(400, "invalid_lines", "lines는 문자열 배열이어야 합니다", headers)
+    if len(raw_lines) > MUSIC_MAX_LINES:
+        return _eo_json_error(400, "too_many_lines",
+                              f"lines는 최대 {MUSIC_MAX_LINES}줄까지 번역할 수 있습니다",
+                              headers, max_lines=MUSIC_MAX_LINES)
+    lines: list[str] = []
+    for item in raw_lines:
+        if item is None:
+            lines.append("")
+        elif isinstance(item, str):
+            lines.append(item)
+        else:
+            return _eo_json_error(400, "invalid_lines", "lines는 문자열 배열이어야 합니다", headers)
+    if sum(len(line) for line in lines) > MUSIC_MAX_TOTAL_CHARS:
+        return _eo_json_error(400, "lyrics_too_long", "가사가 너무 깁니다", headers, max_chars=MUSIC_MAX_TOTAL_CHARS)
+    title = str(body.get("title") or "").strip()[:MUSIC_MAX_META_CHARS]
+    artist = str(body.get("artist") or "").strip()[:MUSIC_MAX_META_CHARS]
+
+    key = _mx_cache_key(lines, title, artist)
+    cached = _mx_cache_get(key)
+    if cached is not None:
+        return JSONResponse(content={"ok": True, "translations": cached["translations"],
+                                     "provider": cached["provider"], "cached": True}, headers=headers)
+    try:
+        translations, provider = await run_in_threadpool(_mx_translate_lines, lines, title, artist)
+    except _MxTranslateError as exc:
+        return _eo_json_error(exc.status_code, exc.code, exc.message, headers)
+    if lines:
+        _mx_cache_put(key, {"translations": translations, "provider": provider})
+    return JSONResponse(content={"ok": True, "translations": translations,
+                                 "provider": provider, "cached": False}, headers=headers)
 
 
 # ---------------------------------------------------------------- 공개 카운터
