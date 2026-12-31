@@ -27,7 +27,7 @@
 | GET | `/rokid/board` | — | Rokid AI 글래스 홈 화면 보드(공개, `Cache-Control: no-store`) — KST `time`·`date`, `news`(Even news.json 상위 3개 헤드라인), `outings`(오늘 갈 만한 곳 상위 2곳 제목·한 줄 요약), `status: "ready"` |
 | POST | `/rokid/ask` | (선택) `X-Rokid-Key` | Rokid 하이브리드 질의 — 오디오(`audio_b64`/multipart)면 Groq Whisper STT 후 `delegated`(피클 업무 위임→AI 비서실 pending)·`news`·`outing`·`instant`(Groq Chat Completions 즉답)으로 라우팅 |
 | GET | `/music/developer-token` | — | Even G2 애플뮤직 가사 앱용 MusicKit Developer Token(ES256 JWT, 12시간 유효, 만료 1시간 전 재발급·인메모리 캐시). `MUSICKIT_TEAM_ID`·`MUSICKIT_KEY_ID`·`MUSICKIT_PRIVATE_KEY` 미설정 시 503 `musickit_not_configured` + `missing` |
-| POST | `/music/translate-lyrics` | — | 가사 줄별 한국어 번역 — `{"lines": [...], "title", "artist"}` (최대 200줄, 빈 줄 유지) → `{"ok", "translations", "provider"}`. Groq Chat Completions(`GROQ_API_KEY`) → Google 공개 번역 폴백, (title, artist, hash(lines)) LRU 100곡 캐시 |
+| POST | `/music/translate-lyrics` | — | 가사 줄별 한국어 번역 + 한/영/일 한글 발음 — `{"lines": [...], "title", "artist", "include_pronunciation"}` (최대 200줄, 빈 줄 유지) → `{"ok", "translations", "pronunciations", "lang", "provider"}`. Groq Chat Completions(`GROQ_API_KEY`) → Google 공개 번역 폴백, (title, artist, hash(lines), include_pronunciation) LRU 100곡 캐시 |
 | POST | `/api/chat/upload` | 세션/API 키 | 파일 업로드 (multipart). 사진 10MB·영상 50MB·파일 20MB, Neon attachments 테이블 영구 저장 |
 | GET | `/api/chat/attachment/{id}?t=토큰` | 세션/API 키/서명 토큰 | 첨부 서빙 (사진·영상 inline, 파일 다운로드) |
 | DELETE | `/api/chat/attachment/{id}` | 세션/API 키 | 첨부 삭제 |
@@ -94,11 +94,14 @@ Even Realities G2용 `even-g2-lyrics-player`(Apple Music 내장 플레이어 + �
   - 토큰은 인메모리 캐시, 만료 1시간 전부터 재발급. 키/팀 ID가 바뀌면 즉시 새로 서명
   - 환경변수 하나라도 없으면 **503** `{"ok": false, "error": "musickit_not_configured", "missing": ["MUSICKIT_PRIVATE_KEY", ...]}`
   - PEM을 읽을 수 없으면 503 `musickit_key_invalid`(`reason`: `invalid_pem` | `not_p256`)
-- `POST /music/translate-lyrics` — JSON `{"lines": ["line1", ...], "title": "...", "artist": "..."}`
-  - 최대 200줄 · 전체 20,000자 · 줄당 빈 문자열/`null`은 빈 줄로 유지(번역 결과에서도 `""`)
-  - 응답: `{"ok": true, "translations": ["번역1", ...], "provider": "groq" | "google" | "groq+google" | "empty", "cached": true|false}` (입력과 같은 길이)
-  - 번역기 우선순위: ① LLM — `GROQ_API_KEY`(또는 `GROQ_WHISPER_API_KEY`)가 있으면 Groq Chat Completions로 20줄씩 나눠 줄별 자연스러운 한국어 번역(JSON 문자열 배열 강제, 줄 수가 다르면 다음 모델 → 그래도 실패하면 Google). ② Google 공개 번역 `translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t` 줄별 폴백(동시 6요청)
-  - 인메모리 LRU 캐시: 키 `(title, artist, sha256(\n으로 이은 lines))`, 최대 100곡. 캐시 적중 시 `cached: true`로 업체를 다시 호출하지 않는다
+- `POST /music/translate-lyrics` — JSON `{"lines": ["line1", ...], "title": "...", "artist": "...", "include_pronunciation": true}`
+  - 최대 200줄 · 전체 20,000자 · 줄당 빈 문자열/`null`은 빈 줄로 유지(번역·발음 결과에서도 `""`)
+  - 응답: `{"ok": true, "translations": ["번역1", ...], "pronunciations": ["발음1", ...], "lang": "en" | "ja" | "ko" | "mixed" | "unknown", "provider": "groq" | "google" | "groq+google" | "empty", "cached": true|false}` (배열은 모두 입력과 같은 길이)
+  - `translations`: 줄별 자연스러운 한국어 번역. `pronunciations`: 영어·일본어(한자·히라가나·가타카나) 원문의 한글 발음 — 예 `"Hello, it's me"` → `"헬로, 잇츠 미"`, `"君の名は"` → `"키미노 나와"`, `"ありがとう"` → `"아리가토"`
+  - 빈 줄 · 한국어 전용 줄 · 간주 줄(`♪`, `[Instrumental]` 등)은 두 배열 모두 `""`. 한국어 전용·간주 줄은 업체에 보내지 않는다
+  - `include_pronunciation`(기본 `true`): 기존처럼 `{"lines": [...]}`만 보내도 발음이 함께 온다. `false`면 LLM에 번역만 요청하고 응답에서 `pronunciations`를 생략한다
+  - 번역기 우선순위: ① LLM — `GROQ_API_KEY`(또는 `GROQ_WHISPER_API_KEY`)가 있으면 Groq Chat Completions로 20줄씩 나눠 `{"translations": [...], "pronunciations": [...]}` JSON 객체를 강제(줄 수가 다르면 다음 모델 → 그래도 실패하면 Google). 모델이 배열 하나만 주거나 발음 배열이 없으면 번역은 살리고 발음은 `""`. ② Google 공개 번역 `translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ko&dt=t` 줄별 폴백(동시 6요청, 이때 발음은 `""`)
+  - 인메모리 LRU 캐시: 키 `(title, artist, sha256(\n으로 이은 lines), include_pronunciation)`, 최대 100곡. 번역·발음을 함께 저장하고 캐시 적중 시 `cached: true`로 업체를 다시 호출하지 않는다
   - 오류: 400 `invalid_json` / `invalid_request` / `invalid_lines` / `too_many_lines` / `lyrics_too_long`, 429 `rate_limited`(분당 상한), 502 `translate_failed`(LLM·Google 모두 실패)
 
 ## 테스트

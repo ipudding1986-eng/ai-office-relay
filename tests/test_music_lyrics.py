@@ -120,6 +120,14 @@ def chat_response(lines, model="openai/gpt-oss-20b"):
             "model": model}
 
 
+def chat_lyrics_response(translations, pronunciations, model="openai/gpt-oss-20b"):
+    """새 형식 LLM 응답: {"translations": [...], "pronunciations": [...]}."""
+    doc = {"translations": translations, "pronunciations": pronunciations}
+    return {"choices": [{"message": {"role": "assistant",
+                                     "content": json.dumps(doc, ensure_ascii=False)}}],
+            "model": model}
+
+
 def gtx_response(*segments):
     """translate_a/single 응답 형태: [[[번역, 원문, ...], ...], null, "en", ...]."""
     return [[[seg, seg, None, None, 10] for seg in segments], None, "en"]
@@ -324,11 +332,13 @@ def test_translate_empty_lines_only_needs_no_upstream(monkeypatch):
     calls = install_http(monkeypatch, lambda req, url, body: _FakeResp(gtx_response("x")))
     resp = client.post("/music/translate-lyrics", json={"lines": []})
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "translations": [], "provider": "empty", "cached": False}
+    assert resp.json() == {"ok": True, "translations": [], "pronunciations": [],
+                           "lang": "unknown", "provider": "empty", "cached": False}
 
     resp = client.post("/music/translate-lyrics", json={"lines": ["", "   "]})
     assert resp.status_code == 200
     assert resp.json()["translations"] == ["", ""]
+    assert resp.json()["pronunciations"] == ["", ""]
     assert resp.json()["provider"] == "empty"
     assert calls == []
 
@@ -581,6 +591,232 @@ def test_translate_rate_limit_returns_429(monkeypatch):
     assert second.json()["error"] == "rate_limited"
     assert second.headers.get("access-control-allow-origin") == "*"
     main._rate.clear()
+
+
+# ---------------------------------------------------------------- 한글 발음(pronunciations)
+
+
+def test_translate_english_returns_hangul_pronunciation_and_korean_translation(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    captured = {}
+
+    def handler(req, url, body):
+        captured["system"] = body["messages"][0]["content"]
+        sent = json.loads(body["messages"][1]["content"])["lines"]
+        assert sent == ["Hello, it's me"]
+        return _FakeResp(chat_lyrics_response(["안녕, 나야"], ["헬로, 잇츠 미"]))
+
+    calls = install_http(monkeypatch, handler)
+    # 기존 클라이언트처럼 lines만 보낸다(include_pronunciation 미지정 → 기본 true)
+    resp = client.post("/music/translate-lyrics", json={"lines": ["Hello, it's me", "", "  "]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["provider"] == "groq"
+    assert body["cached"] is False
+    assert body["translations"] == ["안녕, 나야", "", ""]
+    assert body["pronunciations"] == ["헬로, 잇츠 미", "", ""]
+    assert body["lang"] == "en"
+    # 프롬프트가 영어·일본어와 한글 발음, JSON 객체 형식을 요구한다
+    assert "English and Japanese" in captured["system"]
+    assert "Hangul" in captured["system"]
+    assert "pronunciations" in captured["system"]
+    assert "translations" in captured["system"]
+    assert len(calls) == 1
+
+
+def test_translate_japanese_kanji_kana_returns_pronunciation(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+
+    def handler(req, url, body):
+        sent = json.loads(body["messages"][1]["content"])["lines"]
+        assert sent == ["君の名は", "ありがとう", "カタカナ"]
+        return _FakeResp(chat_lyrics_response(
+            ["너의 이름은", "고마워", "가타카나"],
+            ["키미노 나와", "아리가토", "가타카나"]))
+
+    install_http(monkeypatch, handler)
+    lines = ["君の名は", "ありがとう", "カタカナ"]
+    resp = client.post("/music/translate-lyrics", json={"lines": lines, "title": "君の名は"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "groq"
+    assert body["lang"] == "ja"
+    assert body["translations"] == ["너의 이름은", "고마워", "가타카나"]
+    assert body["pronunciations"] == ["키미노 나와", "아리가토", "가타카나"]
+
+    # 한자만 있는 일본어 줄도 한국어 전용으로 오인하지 않고 LLM에 보낸다
+    assert main._mx_detect_lang(["東京"]) == "ja"
+    assert main._mx_line_needs_llm("東京") is True
+
+
+def test_translate_blank_korean_only_and_instrumental_lines_stay_empty(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    delivered = []
+
+    def handler(req, url, body):
+        sent = json.loads(body["messages"][1]["content"])["lines"]
+        delivered.append(sent)
+        return _FakeResp(chat_lyrics_response(["안녕, 나야"], ["헬로, 잇츠 미"]))
+
+    calls = install_http(monkeypatch, handler)
+    lines = ["사랑해", "", "   ", "♪", "[Instrumental]", "Hello, it's me"]
+    resp = client.post("/music/translate-lyrics", json={"lines": lines, "title": "Mixed"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "groq"
+    assert body["translations"] == ["", "", "", "", "", "안녕, 나야"]
+    assert body["pronunciations"] == ["", "", "", "", "", "헬로, 잇츠 미"]
+    assert delivered == [["Hello, it's me"]]  # 한국어 전용·빈 줄·간주 줄은 LLM에 보내지 않는다
+    assert len(calls) == 1
+
+    assert main._mx_is_korean_only("사랑해") is True
+    assert main._mx_is_korean_only("사랑해 Hello") is False
+    assert main._mx_is_korean_only("君の名は") is False
+    assert main._mx_is_instrumental("♪") is True
+    assert main._mx_is_instrumental("[Instrumental]") is True
+    assert main._mx_is_instrumental("Hello") is False
+
+
+def test_translate_korean_only_song_needs_no_upstream(monkeypatch):
+    calls = install_http(monkeypatch, lambda req, url, body: _FakeResp(gtx_response("x")))
+    resp = client.post("/music/translate-lyrics", json={"lines": ["사랑해", "", "보고 싶어"]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "empty"
+    assert body["lang"] == "ko"
+    assert body["translations"] == ["", "", ""]
+    assert body["pronunciations"] == ["", "", ""]
+    assert calls == []
+
+
+def test_translate_backward_compat_minimal_request_mixed_english_japanese(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+
+    def handler(req, url, body):
+        sent = json.loads(body["messages"][1]["content"])["lines"]
+        assert sent == ["Hello, it's me", "君の名は"]
+        return _FakeResp(chat_lyrics_response(
+            ["안녕, 나야", "너의 이름은"], ["헬로, 잇츠 미", "키미노 나와"]))
+
+    install_http(monkeypatch, handler)
+    # 새 필드 없이 예전 요청 모양 그대로 → 응답에 pronunciations가 기본 포함된다
+    resp = client.post("/music/translate-lyrics", json={"lines": ["Hello, it's me", "君の名は", ""]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["translations"] == ["안녕, 나야", "너의 이름은", ""]
+    assert body["pronunciations"] == ["헬로, 잇츠 미", "키미노 나와", ""]
+    assert body["lang"] == "mixed"
+    assert body["cached"] is False
+    assert body["provider"] == "groq"
+    # 응답 길이는 입력 줄 수와 같다
+    assert len(body["translations"]) == len(body["pronunciations"]) == 3
+
+
+def test_translate_legacy_array_only_llm_response_fills_empty_pronunciations(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    install_http(monkeypatch, lambda req, url, body: _FakeResp(chat_response(["안녕", "잘 가"])))
+    resp = client.post("/music/translate-lyrics", json={"lines": ["Hi", "Bye"], "title": "Legacy"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "groq"
+    assert body["translations"] == ["안녕", "잘 가"]
+    assert body["pronunciations"] == ["", ""]  # 발음 배열이 없는 응답도 번역은 살린다
+
+
+def test_translate_translations_only_dict_fills_empty_pronunciations(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    install_http(monkeypatch, lambda req, url, body: _FakeResp(chat_response({"translations": ["안녕"]})))
+    resp = client.post("/music/translate-lyrics", json={"lines": ["Hi"], "title": "NoPron"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["translations"] == ["안녕"]
+    assert body["pronunciations"] == [""]
+
+
+def test_translate_include_pronunciation_false_skips_pronunciation(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    prompts = []
+
+    def handler(req, url, body):
+        prompts.append(body["messages"][0]["content"])
+        return _FakeResp(chat_lyrics_response(["안녕"], ["하이"]))
+
+    install_http(monkeypatch, handler)
+    resp = client.post("/music/translate-lyrics",
+                       json={"lines": ["Hi"], "include_pronunciation": False, "title": "NoP"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["translations"] == ["안녕"]
+    assert "pronunciations" not in body
+    assert prompts == [main.MUSIC_TRANSLATE_SYSTEM_PROMPT_ONLY]
+    assert "pronunciations" not in prompts[0]
+
+    # 같은 가사라도 발음 포함 요청은 별도 캐시 키로 계산한다
+    resp2 = client.post("/music/translate-lyrics", json={"lines": ["Hi"], "title": "NoP"})
+    assert resp2.status_code == 200
+    assert resp2.json()["cached"] is False
+    assert resp2.json()["pronunciations"] == ["하이"]
+    assert len(prompts) == 2
+
+
+def test_translate_pronunciation_cached_with_translation(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
+    counter = {"n": 0}
+
+    def handler(req, url, body):
+        counter["n"] += 1
+        return _FakeResp(chat_lyrics_response(["너의 이름은"], ["키미노 나와"]))
+
+    install_http(monkeypatch, handler)
+    payload = {"lines": ["君の名は"], "title": "CachePron", "artist": "Singer"}
+    first = client.post("/music/translate-lyrics", json=payload).json()
+    assert first["cached"] is False
+    assert first["pronunciations"] == ["키미노 나와"]
+    second = client.post("/music/translate-lyrics", json=payload).json()
+    assert second["cached"] is True
+    assert second["translations"] == ["너의 이름은"]
+    assert second["pronunciations"] == ["키미노 나와"]
+    assert second["lang"] == "ja"
+    assert counter["n"] == 1
+
+
+def test_translate_google_fallback_leaves_pronunciations_empty(monkeypatch):
+    def handler(req, url, body):
+        assert is_google(url)
+        return _FakeResp(gtx_response("안녕"))
+
+    install_http(monkeypatch, handler)
+    resp = client.post("/music/translate-lyrics", json={"lines": ["Hello"], "title": "GFallback"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["provider"] == "google"
+    assert body["translations"] == ["안녕"]
+    assert body["pronunciations"] == [""]
+
+
+def test_parse_lyrics_json_variants():
+    # 새 객체 형식 (코드 펜스·앞뒤 설명 포함)
+    fenced = "Here you go:\n```json\n" + json.dumps(
+        {"translations": ["안녕", ""], "pronunciations": ["헬로", ""]}, ensure_ascii=False) + "\n```"
+    assert main._mx_parse_lyrics_json(fenced) == (["안녕", ""], ["헬로", ""])
+    # 구 배열 형식 → translations만
+    assert main._mx_parse_lyrics_json('["안녕", "잘 가"]') == (["안녕", "잘 가"], None)
+    # 키 이름 변형·null 항목
+    assert main._mx_parse_lyrics_json(
+        '{"translation": ["안녕", null], "pronunciation": ["헬로", null]}') == (["안녕", ""], ["헬로", ""])
+    # 번역만 있는 형식
+    assert main._mx_parse_lyrics_json('{"translations": ["안녕"]}') == (["안녕"], None)
+    # 기존 헬퍼(배열 꺼내기)는 그대로 동작
+    assert main._mx_parse_translation_array('{"translations": ["안녕"]}') == ["안녕"]
+    with pytest.raises(ValueError):
+        main._mx_parse_lyrics_json("no json here")
+    with pytest.raises(ValueError):
+        main._mx_parse_lyrics_json('{"nothing": []}')
+    with pytest.raises(ValueError):
+        main._mx_parse_lyrics_json('["ok", 3]')
 
 
 # ---------------------------------------------------------------- 기존 기능 회귀

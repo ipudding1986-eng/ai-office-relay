@@ -2437,11 +2437,15 @@ async def rokid_ask(request: Request):
 #   환경변수 MUSICKIT_TEAM_ID · MUSICKIT_KEY_ID · MUSICKIT_PRIVATE_KEY(.p8 PEM, \n 이스케이프 복원).
 #   하나라도 없으면 503 {"ok": false, "error": "musickit_not_configured", "missing": [...]}.
 #   토큰 유효기간 12시간, 만료 1시간 전부터 재발급(인메모리 캐시).
-# POST /music/translate-lyrics : 가사 줄별 한국어 번역.
-#   요청 {"lines": [...], "title": "...", "artist": "..."} (최대 200줄, 빈 줄 유지).
-#   응답 {"ok": true, "translations": [...], "provider": "..."}.
-#   우선순위: Groq Chat Completions(GROQ_API_KEY) → Google 공개 번역 폴백.
-#   (title, artist, sha256(lines)) 기준 인메모리 LRU 100곡 캐시.
+# POST /music/translate-lyrics : 가사 줄별 한국어 번역 + 한글 발음(음역).
+#   요청 {"lines": [...], "title": "...", "artist": "...", "include_pronunciation": true} (최대 200줄, 빈 줄 유지).
+#   응답 {"ok": true, "translations": [...], "pronunciations": [...], "lang": "en|ja|ko|mixed|unknown",
+#         "provider": "...", "cached": false}.
+#   - translations: 줄별 자연스러운 한국어 번역(빈 줄·한국어 전용 줄·간주 줄은 "").
+#   - pronunciations: 영어·일본어 원문의 한글 발음(빈 줄·한국어 전용 줄·간주 줄은 "").
+#     include_pronunciation=false 로 보내면 LLM에 발음을 요청하지 않고 응답에서도 생략한다.
+#   우선순위: Groq Chat Completions(GROQ_API_KEY) → Google 공개 번역 폴백(발음은 빈 문자열).
+#   (title, artist, sha256(lines), include_pronunciation) 기준 인메모리 LRU 100곡 캐시.
 
 MUSICKIT_TOKEN_ENV_KEYS = ("MUSICKIT_TEAM_ID", "MUSICKIT_KEY_ID", "MUSICKIT_PRIVATE_KEY")
 MUSICKIT_TOKEN_TTL = 12 * 60 * 60          # 12시간
@@ -2475,12 +2479,29 @@ MUSIC_OPENAI_MODELS = (
     "gpt-4o",
 )
 MUSIC_TRANSLATE_SYSTEM_PROMPT = (
-    "You are a professional lyric translator for English songs. "
+    "You are a professional lyric translator and pronunciation guide for English and Japanese songs. "
+    "For every lyric line produce two things: (1) a natural, idiomatic Korean translation that can be shown "
+    "on smart-glasses subtitles, and (2) the Korean Hangul pronunciation (transliteration) of the ORIGINAL "
+    "line written the way a Korean speaker would sing it. "
+    "Pronunciation rules: write the original English or Japanese sound in Hangul letters, never in Latin letters; "
+    "for Japanese read kanji the Japanese way and write kana phonetically in Hangul. "
+    "Examples: \"Hello, it's me\" -> translations \"안녕, 나야\", pronunciations \"헬로, 잇츠 미\"; "
+    "\"君の名は\" -> \"너의 이름은\", \"키미노 나와\"; \"ありがとう\" -> \"고마워\", \"아리가토\". "
+    "Keep the meaning, emotion and tone of each line; keep the same order and the exact same number of lines. "
+    "Do not merge or split lines, do not add notes, numbering, quotes or explanations. "
+    "If an input line is blank, already Korean only, or an instrumental/music-symbol line, output an empty string "
+    "for both fields of that line. "
+    "Reply with ONLY a strict JSON object (no markdown code fence) of the form "
+    "{\"translations\": [\"...\"], \"pronunciations\": [\"...\"]} with exactly one string per input line in each array."
+)
+MUSIC_TRANSLATE_SYSTEM_PROMPT_ONLY = (
+    "You are a professional lyric translator for English and Japanese songs. "
     "Translate every lyric line into natural, idiomatic Korean that can be shown on smart-glasses subtitles. "
     "Keep the meaning, emotion and tone of each line; keep the same order and the exact same number of lines. "
     "Do not merge or split lines, do not add notes, numbering, quotes or explanations. "
-    "Reply with ONLY a JSON array of strings (no markdown code fence), one Korean translation per input line. "
-    "If an input element is an empty string, output an empty string for it."
+    "If an input line is blank, already Korean only, or an instrumental/music-symbol line, output an empty string for it. "
+    "Reply with ONLY a strict JSON object (no markdown code fence) of the form "
+    "{\"translations\": [\"...\"]} with exactly one string per input line."
 )
 
 _musickit_token_cache: dict = {"token": None, "expires_at": 0, "fingerprint": ""}
@@ -2611,9 +2632,67 @@ def music_developer_token(request: Request):
 
 # ---------------------------------------------------------------- 가사 번역
 
-def _mx_cache_key(lines: list[str], title: str, artist: str) -> tuple:
+# 한글 음절·자모, 라틴 문자, 가나, CJK 한자 감지.
+_MX_HANGUL_RE = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7a3]")
+_MX_LATIN_RE = re.compile(r"[A-Za-z]")
+_MX_KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
+_MX_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_MX_MUSIC_SYMBOL_RE = re.compile(r"[\u266a\u266b\u2669\u266c\U0001f3b5\U0001f3b6\U0001f3bc]")
+_MX_INSTRUMENTAL_WORD_RE = re.compile(
+    r"^[\[\(\u3010\uff08]?\s*(instrumental|inst\.?|interlude|musical\s+break|music|\ubc18\uc8fc|\uac04\uc8fc|\u524d\u594f|\u9593\u594f|\u30bd\ub85c)\s*[\]\)\u3011\uff09]?$",
+    re.IGNORECASE,
+)
+
+
+def _mx_is_korean_only(line: str) -> bool:
+    """한글만으로 된 줄(영어·일본어 문자가 섞이지 않음). 번역·발음 모두 빈 문자열로 둔다."""
+    if not _MX_HANGUL_RE.search(line):
+        return False
+    return not (_MX_LATIN_RE.search(line) or _MX_KANA_RE.search(line) or _MX_CJK_RE.search(line))
+
+
+def _mx_is_instrumental(line: str) -> bool:
+    """음표 기호뿐이거나 [Instrumental]·간주 같은 간주 표기인 줄."""
+    s = line.strip()
+    if not s:
+        return False
+    if _MX_INSTRUMENTAL_WORD_RE.match(s):
+        return True
+    if _MX_MUSIC_SYMBOL_RE.search(s) and not (_MX_LATIN_RE.search(s) or _MX_HANGUL_RE.search(s)
+                                              or _MX_KANA_RE.search(s) or _MX_CJK_RE.search(s) or re.search(r"\d", s)):
+        return True
+    return False
+
+
+def _mx_line_needs_llm(line: str) -> bool:
+    """LLM에 보내는 줄: 비어 있지 않고, 한국어 전용도 간주 줄도 아닌 줄."""
+    return bool(line.strip()) and not _mx_is_korean_only(line) and not _mx_is_instrumental(line)
+
+
+def _mx_detect_lang(lines: list[str]) -> str:
+    """줄들에서 감지한 노래 언어: en · ja · ko · mixed · unknown."""
+    seen: list[str] = []
+    for line in lines:
+        if not _mx_line_needs_llm(line):
+            continue
+        if _MX_KANA_RE.search(line) or _MX_CJK_RE.search(line):
+            seen.append("ja")
+        elif _MX_LATIN_RE.search(line):
+            seen.append("en")
+    if not seen:
+        if any(_MX_HANGUL_RE.search(line) for line in lines):
+            return "ko"
+        return "unknown"
+    return seen[0] if len(set(seen)) == 1 else "mixed"
+
+
+def _mx_system_prompt(include_pronunciation: bool) -> str:
+    return MUSIC_TRANSLATE_SYSTEM_PROMPT if include_pronunciation else MUSIC_TRANSLATE_SYSTEM_PROMPT_ONLY
+
+
+def _mx_cache_key(lines: list[str], title: str, artist: str, include_pronunciation: bool = True) -> tuple:
     digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
-    return (title.strip().lower(), artist.strip().lower(), digest)
+    return (title.strip().lower(), artist.strip().lower(), digest, bool(include_pronunciation))
 
 
 def _mx_cache_get(key: tuple) -> Optional[dict]:
@@ -2622,12 +2701,22 @@ def _mx_cache_get(key: tuple) -> Optional[dict]:
         if hit is None:
             return None
         _music_lyrics_cache.move_to_end(key)
-        return {"translations": list(hit["translations"]), "provider": hit["provider"]}
+        translations = list(hit["translations"])
+        pronunciations = hit.get("pronunciations")
+        if pronunciations is None:
+            pronunciations = [""] * len(translations)
+        return {"translations": translations, "pronunciations": list(pronunciations), "provider": hit["provider"]}
 
 
 def _mx_cache_put(key: tuple, value: dict) -> None:
+    translations = list(value["translations"])
+    pronunciations = value.get("pronunciations")
+    if pronunciations is None:
+        pronunciations = [""] * len(translations)
     with _music_lyrics_lock:
-        _music_lyrics_cache[key] = {"translations": list(value["translations"]), "provider": value["provider"]}
+        _music_lyrics_cache[key] = {"translations": translations,
+                                    "pronunciations": list(pronunciations),
+                                    "provider": value["provider"]}
         _music_lyrics_cache.move_to_end(key)
         while len(_music_lyrics_cache) > MUSIC_CACHE_MAX_SONGS:
             _music_lyrics_cache.popitem(last=False)
@@ -2650,26 +2739,9 @@ def _mx_llm_backends() -> list[dict]:
     return backends
 
 
-def _mx_parse_translation_array(content: str) -> list[str]:
-    text = str(content or "").strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text).strip()
-    try:
-        doc = json.loads(text)
-    except Exception:  # noqa: BLE001 — 앞뒤에 설명이 붙은 응답
-        start, end = text.find("["), text.rfind("]")
-        if start < 0 or end <= start:
-            raise ValueError("no_json_array") from None
-        doc = json.loads(text[start:end + 1])
-    if isinstance(doc, dict):
-        for field in ("translations", "lines", "result", "items"):
-            if isinstance(doc.get(field), list):
-                doc = doc[field]
-                break
-    if not isinstance(doc, list):
-        raise ValueError("not_a_list")
+def _mx_coerce_string_list(value: list) -> list[str]:
     out: list[str] = []
-    for item in doc:
+    for item in value:
         if item is None:
             out.append("")
         elif isinstance(item, str):
@@ -2679,22 +2751,85 @@ def _mx_parse_translation_array(content: str) -> list[str]:
     return out
 
 
+def _mx_parse_lyrics_json(content: str) -> tuple[Optional[list[str]], Optional[list[str]]]:
+    """LLM 응답에서 (translations, pronunciations) 를 꺼낸다.
+
+    - 새 형식: {"translations": [...], "pronunciations": [...]} (키 이름 변형 허용)
+    - 구 형식(모델이 배열만 준 경우): JSON 배열 → translations 로 보고 pronunciations 는 None
+    - 앞뒤 설명·마크다운 코드 펜스가 붙어도 JSON 부분만 추출.
+    """
+    text = str(content or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
+    doc = None
+    try:
+        doc = json.loads(text)
+    except Exception:  # noqa: BLE001 — 앞뒤에 설명이 붙은 응답
+        doc = None
+    if doc is None:
+        candidates: list[str] = []
+        for open_ch, close_ch in (("{", "}"), ("[", "]")):
+            start, end = text.find(open_ch), text.rfind(close_ch)
+            if 0 <= start < end:
+                candidates.append(text[start:end + 1])
+        for cand in candidates:
+            try:
+                doc = json.loads(cand)
+                break
+            except Exception:  # noqa: BLE001
+                doc = None
+        if doc is None:
+            raise ValueError("no_json") from None
+    if isinstance(doc, list):
+        return _mx_coerce_string_list(doc), None
+    if not isinstance(doc, dict):
+        raise ValueError("not_json_object")
+    translations: Optional[list[str]] = None
+    for field in ("translations", "translation", "lines", "result", "items"):
+        value = doc.get(field)
+        if isinstance(value, list):
+            translations = _mx_coerce_string_list(value)
+            break
+    pronunciations: Optional[list[str]] = None
+    for field in ("pronunciations", "pronunciation", "pronunciation_ko", "romanizations",
+                  "romanization", "transliterations", "transliteration", "phonetics"):
+        value = doc.get(field)
+        if isinstance(value, list):
+            pronunciations = _mx_coerce_string_list(value)
+            break
+    if translations is None and pronunciations is None:
+        raise ValueError("missing_arrays")
+    return translations, pronunciations
+
+
+def _mx_parse_translation_array(content: str) -> list[str]:
+    """구 이름 유지: 번역 배열만 꺼낸다(발음은 무시)."""
+    translations, _pronunciations = _mx_parse_lyrics_json(content)
+    if translations is None:
+        raise ValueError("not_a_list")
+    return translations
+
+
 def _mx_clean_translation(text: str) -> str:
     return re.sub(r"\s*\n\s*", " ", str(text or "")).strip()
 
 
-def _mx_llm_chat(url: str, key: str, model: str, lines: list[str], title: str, artist: str) -> list[str]:
-    """LLM 1회 호출로 lines(비어 있지 않은 줄)의 한국어 번역 배열을 받는다. 줄 수가 다르면 ValueError."""
+def _mx_llm_chat(url: str, key: str, model: str, lines: list[str], title: str, artist: str,
+                 include_pronunciation: bool = True) -> tuple[list[str], list[str]]:
+    """LLM 1회 호출로 (한국어 번역 배열, 한글 발음 배열)을 받는다. 번역 줄 수가 다르면 ValueError.
+
+    모델이 예전처럼 배열 하나만 주거나 발음 배열이 없으면 번역만 살리고 발음은 빈 문자열로 둔다.
+    """
     is_oss = "gpt-oss" in model
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": MUSIC_TRANSLATE_SYSTEM_PROMPT},
+            {"role": "system", "content": _mx_system_prompt(include_pronunciation)},
             {"role": "user", "content": json.dumps(
                 {"title": title, "artist": artist, "lines": lines}, ensure_ascii=False)},
         ],
         "temperature": 0.3,
-        "max_tokens": max(512, min(6000, len(lines) * 120 + 200)),
+        "max_tokens": max(512, min(6000, len(lines) * 160 + 300)),
     }
     if is_oss:
         payload["reasoning_effort"] = "low"
@@ -2715,22 +2850,31 @@ def _mx_llm_chat(url: str, key: str, model: str, lines: list[str], title: str, a
         raise ValueError("response_too_large")
     doc = json.loads(raw.decode("utf-8"))
     content = doc["choices"][0]["message"].get("content") or ""
-    parsed = _mx_parse_translation_array(content)
-    if len(parsed) != len(lines):
+    parsed_translations, parsed_pronunciations = _mx_parse_lyrics_json(content)
+    if parsed_translations is None or len(parsed_translations) != len(lines):
         raise ValueError("line_count_mismatch")
-    return [_mx_clean_translation(x) for x in parsed]
+    translations = [_mx_clean_translation(x) for x in parsed_translations]
+    if not include_pronunciation:
+        return translations, [""] * len(lines)
+    if parsed_pronunciations is None or len(parsed_pronunciations) != len(lines):
+        pronunciations = [""] * len(lines)   # 한 배열만 온 응답은 번역만 살리고 발음은 비운다
+    else:
+        pronunciations = [_mx_clean_translation(x) for x in parsed_pronunciations]
+    return translations, pronunciations
 
 
 def _mx_llm_translate(lines: list[str], title: str, artist: str, backends: list[dict],
-                      deadline: float) -> tuple[list[str], str, str]:
-    """(translations, provider, model). 모든 후보 실패 시 _MxLlmUnavailable."""
+                      deadline: float, include_pronunciation: bool = True
+                      ) -> tuple[list[str], list[str], str, str]:
+    """(translations, pronunciations, provider, model). 모든 후보 실패 시 _MxLlmUnavailable."""
     for backend in backends:
         for model in backend["models"]:
             if _mx_now() >= deadline:
                 raise _MxLlmUnavailable("time_budget")
             try:
-                out = _mx_llm_chat(backend["url"], backend["key"], model, lines, title, artist)
-                return out, backend["provider"], model
+                translations, pronunciations = _mx_llm_chat(
+                    backend["url"], backend["key"], model, lines, title, artist, include_pronunciation)
+                return translations, pronunciations, backend["provider"], model
             except urllib.error.HTTPError as exc:
                 try:
                     exc.read(2048)
@@ -2782,12 +2926,19 @@ def _mx_google_translate_lines(lines: list[str]) -> list[str]:
         raise _MxTranslateError("translate_failed", "가사 번역에 실패했습니다. 잠시 후 다시 시도해 주세요", 502) from None
 
 
-def _mx_translate_lines(lines: list[str], title: str, artist: str) -> tuple[list[str], str]:
-    """빈 줄은 빈 문자열로 유지하고, 비어 있지 않은 줄만 LLM → Google 순으로 번역한다."""
-    indexes = [i for i, line in enumerate(lines) if line.strip()]
-    result = ["" for _ in lines]
+def _mx_translate_lines(lines: list[str], title: str, artist: str,
+                        include_pronunciation: bool = True) -> tuple[list[str], list[str], str]:
+    """(translations, pronunciations, provider).
+
+    빈 줄·한국어 전용 줄·간주 줄은 두 배열에서 모두 빈 문자열로 두고,
+    그 밖의 줄만 LLM(Groq → OpenAI) → Google 공개 번역 순으로 처리한다.
+    Google 폴백에서는 발음을 만들 수 없어 빈 문자열로 둔다.
+    """
+    indexes = [i for i, line in enumerate(lines) if _mx_line_needs_llm(line)]
+    translations = ["" for _ in lines]
+    pronunciations = ["" for _ in lines]
     if not indexes:
-        return result, "empty"
+        return translations, pronunciations, "empty"
     backends = _mx_llm_backends()
     deadline = _mx_now() + MUSIC_LLM_TOTAL_BUDGET
     llm_disabled = not backends
@@ -2796,9 +2947,11 @@ def _mx_translate_lines(lines: list[str], title: str, artist: str) -> tuple[list
     for batch in batches:
         batch_lines = [lines[i] for i in batch]
         values: Optional[list[str]] = None
+        batch_pronunciations: Optional[list[str]] = None
         if not llm_disabled:
             try:
-                values, provider, _model = _mx_llm_translate(batch_lines, title, artist, backends, deadline)
+                values, batch_pronunciations, provider, _model = _mx_llm_translate(
+                    batch_lines, title, artist, backends, deadline, include_pronunciation)
                 providers.append(provider)
             except _MxLlmUnavailable:
                 llm_disabled = True  # 이번 요청에서는 다시 시도하지 않고 바로 Google 폴백
@@ -2806,14 +2959,33 @@ def _mx_translate_lines(lines: list[str], title: str, artist: str) -> tuple[list
         if values is None:
             values = _mx_google_translate_lines(batch_lines)
             providers.append("google")
-        for idx, value in zip(batch, values):
-            result[idx] = value
-    return result, "+".join(dict.fromkeys(providers))
+            batch_pronunciations = [""] * len(batch)
+        for pos, idx in enumerate(batch):
+            translations[idx] = values[pos] if pos < len(values) else ""
+            if include_pronunciation and batch_pronunciations is not None and pos < len(batch_pronunciations):
+                pronunciations[idx] = batch_pronunciations[pos]
+    return translations, pronunciations, "+".join(dict.fromkeys(providers))
+
+
+def _mx_parse_bool(value, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("0", "false", "no", "off", ""):
+            return False
+        if text in ("1", "true", "yes", "on"):
+            return True
+    return default
 
 
 @app.post("/music/translate-lyrics")
 async def music_translate_lyrics(request: Request):
-    """Even G2 애플뮤직 가사 앱용 줄별 한국어 번역(공개·CORS 허용·LRU 캐시)."""
+    """Even G2 애플뮤직 가사 앱용 줄별 한국어 번역·한글 발음(공개·CORS 허용·LRU 캐시)."""
     headers = _eo_cors_headers(request)
     try:
         rate_limit(request)  # 공개 엔드포인트의 Groq 비용 보호
@@ -2844,20 +3016,30 @@ async def music_translate_lyrics(request: Request):
         return _eo_json_error(400, "lyrics_too_long", "가사가 너무 깁니다", headers, max_chars=MUSIC_MAX_TOTAL_CHARS)
     title = str(body.get("title") or "").strip()[:MUSIC_MAX_META_CHARS]
     artist = str(body.get("artist") or "").strip()[:MUSIC_MAX_META_CHARS]
+    include_pronunciation = _mx_parse_bool(body.get("include_pronunciation"), True)
+    lang = _mx_detect_lang(lines)
 
-    key = _mx_cache_key(lines, title, artist)
+    key = _mx_cache_key(lines, title, artist, include_pronunciation)
     cached = _mx_cache_get(key)
     if cached is not None:
-        return JSONResponse(content={"ok": True, "translations": cached["translations"],
-                                     "provider": cached["provider"], "cached": True}, headers=headers)
+        content = {"ok": True, "translations": cached["translations"], "lang": lang,
+                   "provider": cached["provider"], "cached": True}
+        if include_pronunciation:
+            content["pronunciations"] = cached["pronunciations"]
+        return JSONResponse(content=content, headers=headers)
     try:
-        translations, provider = await run_in_threadpool(_mx_translate_lines, lines, title, artist)
+        translations, pronunciations, provider = await run_in_threadpool(
+            _mx_translate_lines, lines, title, artist, include_pronunciation)
     except _MxTranslateError as exc:
         return _eo_json_error(exc.status_code, exc.code, exc.message, headers)
     if lines:
-        _mx_cache_put(key, {"translations": translations, "provider": provider})
-    return JSONResponse(content={"ok": True, "translations": translations,
-                                 "provider": provider, "cached": False}, headers=headers)
+        _mx_cache_put(key, {"translations": translations, "pronunciations": pronunciations,
+                            "provider": provider})
+    content = {"ok": True, "translations": translations, "lang": lang,
+               "provider": provider, "cached": False}
+    if include_pronunciation:
+        content["pronunciations"] = pronunciations
+    return JSONResponse(content=content, headers=headers)
 
 
 # ---------------------------------------------------------------- Spotify OAuth 콜백
